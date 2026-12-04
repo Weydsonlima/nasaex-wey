@@ -11,7 +11,9 @@ export type RoomKindKey =
   | "field"
   | "restroom"
   | "common"
-  | "admin";
+  | "admin"
+  | "production"
+  | "nerp";
 
 /** Atalho de uma sala para o módulo real da plataforma (spec 0120, D-2). `appKey` é o app da matriz de permissões. */
 export interface ModuleLink {
@@ -49,6 +51,10 @@ export const ROOM_KINDS: Record<RoomKindKey, RoomKind> = {
   restroom: { label: "Banheiros", module: "Workspace (inspeções)", color: "#5fd6c4", floor: ["checker", "#f2f6f7", "#cfdde0"], accessApp: null, links: [] },
   common: { label: "Copa", module: "—", color: "#ffc93c", floor: ["dots", "#ffe58a", "#f2b632"], accessApp: null, links: [] },
   admin: { label: "Administrativo", module: "—", color: "#ff5d8f", floor: ["planks", "#8a6f9e", "#6e5683"], accessApp: null, links: [] },
+  // Sala ligada a um workspace (spec 0131): colunas viram elevadores, cartões viram veículos.
+  production: { label: "Produção", module: "Workspace", color: "#9fb3c8", floor: ["checker", "#8e98a6", "#7a8494"], accessApp: "workspace", links: [WORKSPACE] },
+  // Galpão do WMS do NERP (spec 0134): porta-paletes, caixas e validade lidos do ERP pela integração de Satélites.
+  nerp: { label: "NERP · Galpão", module: "NERP (WMS)", color: "#2f80ff", floor: ["plain", "#a3a8ae", "#959aa1"], accessApp: null, links: [] },
 };
 
 /** Apps da matriz que as salas usam: o servidor só consulta estes (spec 0120, RNF-2). */

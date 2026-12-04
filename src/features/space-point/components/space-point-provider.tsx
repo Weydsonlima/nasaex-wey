@@ -19,6 +19,12 @@ import {
   type PopupTemplateData,
 } from "../store/use-space-point-store";
 import { DEFAULT_RULES } from "@/app/router/space-point/defaults";
+import { isWmsAction } from "@/features/orbita-station/lib/warehouse-points";
+
+/** Evento da janela com o mesmo corpo do "points:updated" do Pusher, para telas que queiram reagir (spec 0143). */
+export const SPACE_POINT_UPDATED_EVENT = "space-point:updated";
+
+export type SpacePointUpdatedDetail = { spAwarded: number; totalSP: number; action: string };
 
 // PopupTemplateData moved to ../store/use-space-point-store.ts
 
@@ -56,7 +62,6 @@ export function SpacePointProvider({
   // ── Pusher listener: real-time points updates ────────────────────────────
   useEffect(() => {
     const userId = session?.user?.id;
-    console.log("Passou");
     if (!userId) return;
 
     const channel = pusherClient.subscribe(`private-user-${userId}`);
@@ -77,6 +82,9 @@ export function SpacePointProvider({
       }) => {
         // Invalidar cache TanStack Query
         queryClient.invalidateQueries({ queryKey: ["spacePoint"] });
+        window.dispatchEvent(new CustomEvent(SPACE_POINT_UPDATED_EVENT, { detail: data }));
+        // Na estação, os pontos do galpão ganham o efeito de jogo dela (spec 0143) em vez do toast.
+        if (isWmsAction(data.action) && window.location.pathname.startsWith("/orbita-station")) return;
 
         const isPenalty = data.spAwarded < 0;
 

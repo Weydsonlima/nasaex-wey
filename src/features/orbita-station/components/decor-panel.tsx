@@ -3,11 +3,19 @@
 import { useEffect, useState } from "react";
 import { Move, RotateCw, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 import type { DecorPlacementState } from "../engine/decor-layer";
 import type { StationDecorItem } from "../hooks/use-orbita-station";
-import { AVAILABLE_DECOR, DECOR_CATEGORIES, findDecorItem, type DecorCategory } from "../layout/decor-catalog";
+import { AVAILABLE_DECOR, DECOR_CATEGORIES, ITEM_ROLE_LABELS, ROLES_WITH_PERSON, findDecorItem, type DecorCategory, type ItemRole } from "../layout/decor-catalog";
 import { MAX_ITEMS_PER_STATION, PLACEMENT_PROBLEM_TEXT } from "../layout/decor-placement";
+
+/** Pergunta da pessoa ligada à função do móvel. */
+const PERSON_LABELS: Partial<Record<ItemRole, string>> = {
+  attendant_seat: "Quem senta aqui",
+  equipment_operator: "Quem opera",
+  stock_worker: "Quem trabalha aqui",
+};
 
 interface DecorPanelProps {
   items: readonly StationDecorItem[];
@@ -22,6 +30,69 @@ interface DecorPanelProps {
   onClose: () => void;
   /** Foto do item, desenhada pelo motor e guardada em cache. */
   thumbnailOf: (itemKey: string) => Promise<string | null>;
+  /** Aba que abre primeiro: a do ramo da sala onde a pessoa está (spec 0131, RF-53). */
+  initialCategory: DecorCategory;
+  /** Pessoas da empresa, para "Quem senta aqui" e "De quem é" (spec 0131, RF-58 e RF-60). */
+  people: readonly { id: string; name: string }[];
+  onSetRole: (item: StationDecorItem, role: ItemRole | null, roleUserId: string | null) => void;
+}
+
+const NO_ROLE = "__none__";
+const ANYONE = "__anyone__";
+
+/** Função do móvel (spec 0131, RF-57): só as que servem para ele; cadeira de atendente e mesa pedem uma pessoa. */
+function RoleSection({
+  item,
+  people,
+  isBusy,
+  onSetRole,
+}: {
+  item: StationDecorItem;
+  people: readonly { id: string; name: string }[];
+  isBusy: boolean;
+  onSetRole: (item: StationDecorItem, role: ItemRole | null, roleUserId: string | null) => void;
+}) {
+  const roles = findDecorItem(item.itemKey)?.roles ?? [];
+  if (!roles.length) return <p className="text-xs text-white/50">Este móvel é só decoração: não tem função.</p>;
+  const role = item.role ?? null;
+  const needsPerson = role !== null && ROLES_WITH_PERSON.includes(role);
+  return (
+    <section className="space-y-2 rounded-xl border border-white/10 bg-white/5 p-3">
+      <span className="text-xs uppercase tracking-wider text-white/60">Função</span>
+      <Select value={role ?? NO_ROLE} disabled={isBusy} onValueChange={(value) => onSetRole(item, value === NO_ROLE ? null : (value as ItemRole), null)}>
+        <SelectTrigger aria-label="Função do móvel" className="h-9 w-full border-white/20 bg-black/40 text-white">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={NO_ROLE}>Sem função</SelectItem>
+          {roles.map((option) => (
+            <SelectItem key={option} value={option}>
+              {ITEM_ROLE_LABELS[option]}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {needsPerson && (
+        <label className="block space-y-1">
+          <span className="text-xs text-white/60">{PERSON_LABELS[role] ?? "De quem é"}</span>
+          <Select value={item.roleUserId ?? ANYONE} disabled={isBusy} onValueChange={(value) => onSetRole(item, role, value === ANYONE ? null : value)}>
+            <SelectTrigger aria-label={PERSON_LABELS[role] ?? "De quem é a mesa"} className="h-9 w-full border-white/20 bg-black/40 text-white">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={ANYONE}>{role === "attendant_seat" ? "Qualquer atendente" : "Ninguém"}</SelectItem>
+              {people.map((person) => (
+                <SelectItem key={person.id} value={person.id}>
+                  {person.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </label>
+      )}
+      {role === "attendant_seat" && <p className="text-[11px] text-white/50">O cliente atendido fica de pé à frente da cadeira, do outro lado do balcão.</p>}
+    </section>
+  );
 }
 
 function DecorThumbnail({ itemKey, thumbnailOf }: { itemKey: string; thumbnailOf: (itemKey: string) => Promise<string | null> }) {
@@ -44,8 +115,8 @@ function DecorThumbnail({ itemKey, thumbnailOf }: { itemKey: string; thumbnailOf
 }
 
 /** Modo Decorar (spec 0118, RF-10 e RF-11): o catálogo para escolher e as ações do item clicado na estação. */
-export function DecorPanel({ items, hiddenIds, selectedId, isBusy, onChoose, onMove, onRotate, onPickUp, onDeselect, onClose, thumbnailOf }: DecorPanelProps) {
-  const [category, setCategory] = useState<DecorCategory>("sala");
+export function DecorPanel({ items, hiddenIds, selectedId, isBusy, onChoose, onMove, onRotate, onPickUp, onDeselect, onClose, thumbnailOf, initialCategory, people, onSetRole }: DecorPanelProps) {
+  const [category, setCategory] = useState<DecorCategory>(initialCategory);
   const selected = selectedId ? items.find((item) => item.id === selectedId) : undefined;
   const hidden = items.filter((item) => hiddenIds.has(item.id));
   const isFull = items.length >= MAX_ITEMS_PER_STATION;
@@ -62,6 +133,7 @@ export function DecorPanel({ items, hiddenIds, selectedId, isBusy, onChoose, onM
       {selected ? (
         <div className="space-y-4">
           <h2 className="text-xl font-semibold leading-tight">{findDecorItem(selected.itemKey)?.name ?? "Item indisponível"}</h2>
+          <RoleSection item={selected} people={people} isBusy={isBusy} onSetRole={onSetRole} />
           <div className="grid gap-2">
             <Button disabled={isBusy} onClick={() => onMove(selected)}>
               <Move /> Mover
@@ -81,7 +153,7 @@ export function DecorPanel({ items, hiddenIds, selectedId, isBusy, onChoose, onM
         <div className="space-y-4">
           <p className="text-sm text-white/70">
             Escolha um item e clique no piso para soltar. <kbd className="rounded bg-white/15 px-1">R</kbd> gira e{" "}
-            <kbd className="rounded bg-white/15 px-1">Esc</kbd> cancela. Clique num item da estação para mover ou tirar.
+            <kbd className="rounded bg-white/15 px-1">Esc</kbd> cancela. Clique em qualquer móvel da estação para mover, girar, tirar ou mudar a função.
           </p>
           <div className="flex flex-wrap gap-1.5" role="group" aria-label="Categorias">
             {DECOR_CATEGORIES.map((option) => (

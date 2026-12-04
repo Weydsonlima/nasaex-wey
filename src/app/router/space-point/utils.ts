@@ -88,6 +88,7 @@ export async function awardPoints(
   action: string,
   descriptionOverride?: string,
   metadataOverride?: object,
+  options?: { externalRef?: string },
 ): Promise<{
   points: number;
   newSeals: {
@@ -108,6 +109,19 @@ export async function awardPoints(
   });
   if (!rule || rule.points === 0)
     return { points: 0, newSeals: [], totalPoints: 0, popupTemplateId: null };
+
+  // Mesma etapa avisada duas vezes (webhook repetido) pontua uma vez só.
+  if (options?.externalRef) {
+    const alreadyAwarded = await prisma.spacePointTransaction.findFirst({
+      where: {
+        userPoint: { userId },
+        metadata: { path: ["externalRef"], equals: options.externalRef },
+      },
+      select: { id: true },
+    });
+    if (alreadyAwarded)
+      return { points: 0, newSeals: [], totalPoints: 0, popupTemplateId: null };
+  }
 
   if (rule.cooldownHours) {
     const cutoff = new Date(Date.now() - rule.cooldownHours * 3_600_000);
@@ -151,9 +165,13 @@ export async function awardPoints(
       data: {
         userPointId: userPoint.id,
         ruleId: rule.id,
+        orgId,
         points: rule.points,
         description: descriptionOverride ?? rule.label,
-        metadata: metadataOverride ?? {},
+        metadata: {
+          ...(metadataOverride ?? {}),
+          ...(options?.externalRef ? { externalRef: options.externalRef } : {}),
+        },
       },
     }),
     prisma.userSpacePoint.update({

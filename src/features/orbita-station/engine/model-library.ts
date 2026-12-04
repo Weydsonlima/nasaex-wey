@@ -1,9 +1,12 @@
 // Modelos 3D servidos de public/orbita-station/models (KayKit — Kay Lousberg; Kenney Space Station Kit —
-// www.kenney.nl; ambos CC0). Cada modelo é baixado uma vez; os móveis da cena são clones que dividem a geometria.
+// www.kenney.nl; pessoas — Quaternius; todos CC0). Cada modelo é baixado uma vez; os móveis da cena são clones que dividem a geometria.
 import * as THREE from "three";
 import { GLTFLoader, type GLTF } from "three/addons/loaders/GLTFLoader.js";
 import type { DecorItem } from "../layout/decor-catalog";
+import { PERSON_MODEL_KEYS, type PersonModelKey } from "../lib/people-models";
 import { litMaterial } from "./materials";
+import { RoomPieceMaterials, buildRoomPiece } from "./room-pieces";
+import { TradeDecorMaterials, buildTradeDecor } from "./trade-decor";
 
 const MODELS_URL = "/orbita-station/models";
 
@@ -25,15 +28,8 @@ export const FURNITURE_FILES = {
 
 export type FurnitureName = keyof typeof FURNITURE_FILES;
 
-export const CHARACTER_BODIES = ["Knight", "Rogue", "Ranger", "Mage", "Barbarian"] as const;
-export type CharacterBody = (typeof CHARACTER_BODIES)[number];
-
-export interface CharacterAssets {
-  models: Record<CharacterBody, THREE.Group>;
-  palettes: Record<CharacterBody, ImageBitmap>;
-  clips: THREE.AnimationClip[];
-  /** GLB do avatar Órbita: só o capacete (Helmet__ / Visor__) é usado. */
-  helmet: THREE.Group;
+export interface PeopleAssets {
+  models: Record<PersonModelKey, { scene: THREE.Group; clips: THREE.AnimationClip[] }>;
 }
 
 async function loadImage(url: string, signal: AbortSignal): Promise<ImageBitmap> {
@@ -60,7 +56,10 @@ export class ModelLibrary {
   private readonly ownedMaterials: THREE.Material[] = [];
   private readonly ownedGeometries = new Set<THREE.BufferGeometry>();
   private readonly bitmaps: ImageBitmap[] = [];
-  characters: CharacterAssets | null = null;
+  /** Itens montados em código (spec 0131, D-14): criados só quando o primeiro aparece. */
+  private tradeMaterials: TradeDecorMaterials | null = null;
+  private roomPieceMaterials: RoomPieceMaterials | null = null;
+  people: PeopleAssets | null = null;
 
   private async loadGltf(url: string): Promise<GLTF> {
     const gltf = await this.loader.loadAsync(url);
@@ -116,33 +115,23 @@ export class ModelLibrary {
     );
   }
 
-  async loadCharacters(): Promise<void> {
-    const [models, palettes, clips, helmet] = await Promise.all([
-      Promise.all(CHARACTER_BODIES.map((body) => this.loadGltf(`${MODELS_URL}/characters/${body}.glb`).then((gltf) => gltf.scene))),
-      Promise.all(CHARACTER_BODIES.map((body) => loadImage(`${MODELS_URL}/characters/${body}.png`, this.abort.signal))),
-      Promise.all([0, 1].map((index) => this.loadGltf(`${MODELS_URL}/characters/animations-${index}.glb`))),
-      this.loadGltf(`${MODELS_URL}/characters/orbita-helmet.glb`),
-    ]);
-    this.bitmaps.push(...palettes);
-    // Os personagens da cena são clones: a geometria fica com a biblioteca.
-    [...models, helmet.scene].forEach(markShared);
-    // As animações também gravam a escala dos ossos e desfariam o encolhimento da cabeça a cada quadro.
-    const allClips = clips.flatMap((gltf) => gltf.animations);
-    allClips.forEach((clip) => {
-      clip.tracks = clip.tracks.filter((track) => !track.name.endsWith(".scale"));
+  /** Pessoas da estação (spec 0142): oito modelos de roupa comum, cada um com as animações dele. */
+  async loadPeople(): Promise<void> {
+    const loaded = await Promise.all(PERSON_MODEL_KEYS.map((key) => this.loadGltf(`${MODELS_URL}/people/${key}.glb`)));
+    loaded.forEach((gltf) => {
+      // As pessoas da cena são clones: geometria e materiais ficam com a biblioteca.
+      markShared(gltf.scene);
+      gltf.scene.traverse((object) => {
+        if (!(object instanceof THREE.Mesh)) return;
+        const materials: THREE.Material[] = Array.isArray(object.material) ? object.material : [object.material];
+        materials.forEach((material) => {
+          material.userData.shared = true;
+          this.ownedMaterials.push(material);
+        });
+      });
     });
-    helmet.scene.traverse((object) => {
-      if (object instanceof THREE.Mesh && object.material instanceof THREE.MeshStandardMaterial) {
-        // Reflexo cheio deixa o capacete branco acima do limite do brilho; o visor fica com mais reflexo.
-        object.material.envMapIntensity = object.material.name === "visor" ? 0.8 : 0.25;
-        this.ownedMaterials.push(object.material);
-      }
-    });
-    this.characters = {
-      models: Object.fromEntries(CHARACTER_BODIES.map((body, index) => [body, models[index]])) as Record<CharacterBody, THREE.Group>,
-      palettes: Object.fromEntries(CHARACTER_BODIES.map((body, index) => [body, palettes[index]])) as Record<CharacterBody, ImageBitmap>,
-      clips: allClips,
-      helmet: helmet.scene,
+    this.people = {
+      models: Object.fromEntries(PERSON_MODEL_KEYS.map((key, index) => [key, { scene: loaded[index].scene, clips: loaded[index].animations }])) as PeopleAssets["models"],
     };
   }
 
@@ -151,13 +140,27 @@ export class ModelLibrary {
     await Promise.all(
       items.map((item) => {
         if (this.decor.has(item.key)) return Promise.resolve();
+        const source = item.model;
+        if (!source) {
+          this.tradeMaterials ??= new TradeDecorMaterials();
+          this.roomPieceMaterials ??= new RoomPieceMaterials();
+          const built = buildTradeDecor(item.key, this.tradeMaterials) ?? buildRoomPiece(item.key, this.roomPieceMaterials, (name) => this.cloneFurniture(name));
+          if (built) {
+            built.traverse((object) => {
+              if (object instanceof THREE.Mesh) this.ownedGeometries.add(object.geometry);
+            });
+            markShared(built);
+            this.decor.set(item.key, built);
+          }
+          return Promise.resolve();
+        }
         const pending = this.decorLoading.get(item.key);
         if (pending) return pending;
-        const loading = this.loadGltf(`${MODELS_URL}/furniture/${item.file}`)
+        const loading = this.loadGltf(`${MODELS_URL}/furniture/${source.file}`)
           .then((gltf) => {
             gltf.scene.traverse((object) => {
               if (!(object instanceof THREE.Mesh)) return;
-              const atlas = this.atlasMaterials.get(item.atlas);
+              const atlas = this.atlasMaterials.get(source.atlas);
               if (atlas) object.material = atlas;
               object.castShadow = true;
               object.receiveShadow = true;
@@ -193,6 +196,8 @@ export class ModelLibrary {
     this.ownedMaterials.forEach((material) => material.dispose());
     this.ownedTextures.forEach((texture) => texture.dispose());
     this.bitmaps.forEach((bitmap) => bitmap.close());
+    this.tradeMaterials?.dispose();
+    this.roomPieceMaterials?.dispose();
     this.furniture.clear();
     this.decor.clear();
     this.characters = null;

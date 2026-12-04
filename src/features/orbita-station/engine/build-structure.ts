@@ -1,29 +1,45 @@
 import * as THREE from "three";
 import { ROOM_KINDS } from "../layout/room-kinds";
 import {
+  DOCK_DOOR_HEIGHT,
+  DOCK_HEADER_TOP,
+  DOCK_PIT_DEPTH,
+  DOCK_PIT_FLAT,
+  DOCK_PIT_FLOOR_Y,
+  DOCK_PIT_RAMP,
+  DOCK_WIDTH,
+  dockPits,
+  type DockPit,
   DOOR_WIDTH,
   HALL_WIDTH,
-  ROOM_DEPTH,
-  ROOM_GAP_Z,
   WALL_HEIGHT,
+  fromBackZ,
+  localDirection,
+  localToWorld,
+  roomYaw,
+  type LocalWall,
   type Obstacle,
   type RoomLayout,
   type StationLayout,
 } from "../layout/station-layout";
-import { furnishRoom } from "./furnish-room";
-import { drawFloorTexture, litMaterial, type StationMaterials } from "./materials";
-import type { ModelLibrary } from "./model-library";
+import { canvasTexture, drawFloorTexture, glowMaterial, litMaterial, type StationMaterials } from "./materials";
 import { addBox, addCylinder, addTube } from "./primitives";
+import { SERVICE_PIT, servicePits } from "../layout/production-layout";
+import { CONTAINER_DEFAULT_COLOR } from "../lib/station-settings";
+import { siteStreetRect } from "../layout/site-structure";
+import { DEFAULT_BAND_HEIGHT_M, type SiteRect, type StationSite } from "../lib/site-settings";
+import { buildSite, type RoofVisual } from "./site-structure";
 
 /** O que o motor anima em cada sala depois de montada. */
 export interface RoomVisual {
   layout: RoomLayout;
   group: THREE.Group;
   floorMaterial: THREE.MeshStandardMaterial;
+  /** Teto do contêiner: some quando o personagem está dentro, como os telhados do terreno. */
+  roof?: RoofVisual;
+  /** Setor sem piso: o brilho de quem entra é uma mancha da cor do setor por cima do chão do terreno. */
+  enterWash?: THREE.MeshBasicMaterial;
   doorPanels: THREE.Mesh[];
-  screens: THREE.Mesh[];
-  ring: THREE.Mesh | null;
-  spinner: THREE.Mesh | null;
   doorOpen: number;
   enterGlow: number;
 }
@@ -32,6 +48,8 @@ export interface BuiltStation {
   root: THREE.Group;
   rooms: RoomVisual[];
   obstacles: Obstacle[];
+  /** Telhados do terreno (spec 0147), que o motor deixa transparentes conforme a vista. */
+  roofs: RoofVisual[];
 }
 
 function buildHall(root: THREE.Group, layout: StationLayout, materials: StationMaterials) {
@@ -66,44 +84,387 @@ function buildHall(root: THREE.Group, layout: StationLayout, materials: StationM
   });
 }
 
-function buildRoom(root: THREE.Group, room: RoomLayout, materials: StationMaterials, library: ModelLibrary, obstacles: Obstacle[]): RoomVisual {
+/** Pátio da planta livre (RF-32): um piso só, por baixo das salas, com a borda do terreno. */
+function buildGround(root: THREE.Group, layout: StationLayout, materials: StationMaterials) {
+  const { minX, maxX, minZ, maxZ } = layout.bounds;
+  const sizeX = maxX - minX;
+  const sizeZ = maxZ - minZ;
+  const centerX = (minX + maxX) / 2;
+  const centerZ = (minZ + maxZ) / 2;
+  const groundMaterial = materials.hall.clone();
+  groundMaterial.map = materials.hall.map!.clone();
+  groundMaterial.userData.ownsMap = true;
+  const pits = dockPits(layout.rooms);
+  const valetas = servicePits(layout.rooms);
+  const holes = [...pits, ...valetas];
+  // Topo 1 cm abaixo do piso das salas: sem piscar onde os dois se encontram. O fosso das docas e as valetas furam o piso e o casco.
+  rectsAround({ minX, maxX, minZ, maxZ }, holes).forEach((rect) => addGroundBox(root, rect, 0.24, -0.16, groundMaterial));
+  rectsAround({ minX: minX - 0.3, maxX: maxX + 0.3, minZ: minZ - 0.3, maxZ: maxZ + 0.3 }, holes).forEach((rect) =>
+    addBox(root, rect.maxX - rect.minX, 1.3, rect.maxZ - rect.minZ, materials.hull, (rect.minX + rect.maxX) / 2, -0.75, (rect.minZ + rect.maxZ) / 2),
+  );
+  pits.forEach((pit) => buildDockPit(root, pit, materials));
+  valetas.forEach((pit) => buildServicePit(root, pit, materials));
+  addBox(root, sizeX - 2, 0.7, sizeZ - 2, materials.hullDark, centerX, -1.6, centerZ);
+  ([[sizeX, centerX, minZ, 0, -1], [sizeX, centerX, maxZ, 0, 1], [sizeZ, minX, centerZ, -1, 0], [sizeZ, maxX, centerZ, 1, 0]] as const).forEach(
+    ([length, x, z, outX, outZ]) => {
+      const isAlongX = outZ !== 0;
+      // Muro com vãos onde há portão (RF-39).
+      const openings = layout.gates
+        .filter((gate) => gate.outX === outX && gate.outZ === outZ)
+        .map((gate) => [(isAlongX ? gate.x : gate.z) - (isAlongX ? x : z), gate.width] as const)
+        .sort((first, second) => first[0] - second[0]);
+      let start = -length / 2;
+      [...openings.map(([along, width]) => [along - width / 2, along + width / 2] as const), [length / 2, length / 2] as const].forEach(([openFrom, openTo]) => {
+        const segment = openFrom - start;
+        if (segment > 0.2) {
+          const center = start + segment / 2;
+          const segmentX = isAlongX ? x + center : x;
+          const segmentZ = isAlongX ? z : z + center;
+          addBox(root, isAlongX ? segment : 0.3, 0.55, isAlongX ? 0.3 : segment, materials.wallLow, segmentX, 0.5, segmentZ);
+          addTube(root, segment, 0.13, materials.rail, segmentX, 0.85, segmentZ, isAlongX);
+        }
+        start = openTo;
+      });
+    },
+  );
+  layout.gates.forEach((gate) => buildGate(root, gate, materials, 2.6));
+}
+
+interface Rect {
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+}
+
+/** Retângulo menos os buracos, em faixas: corta nas bordas dos buracos e junta as células livres de cada faixa. */
+function rectsAround(outer: Rect, holes: readonly Rect[]): Rect[] {
+  if (holes.length === 0) return [outer];
+  const clamp = (value: number, from: number, to: number) => Math.min(to, Math.max(from, value));
+  const xs = [...new Set([outer.minX, outer.maxX, ...holes.flatMap((hole) => [clamp(hole.minX, outer.minX, outer.maxX), clamp(hole.maxX, outer.minX, outer.maxX)])])].sort((first, second) => first - second);
+  const zs = [...new Set([outer.minZ, outer.maxZ, ...holes.flatMap((hole) => [clamp(hole.minZ, outer.minZ, outer.maxZ), clamp(hole.maxZ, outer.minZ, outer.maxZ)])])].sort((first, second) => first - second);
+  const rects: Rect[] = [];
+  for (let row = 0; row < zs.length - 1; row++) {
+    let open: Rect | null = null;
+    for (let column = 0; column < xs.length - 1; column++) {
+      const centerX = (xs[column] + xs[column + 1]) / 2;
+      const centerZ = (zs[row] + zs[row + 1]) / 2;
+      const isHole = holes.some((hole) => centerX > hole.minX && centerX < hole.maxX && centerZ > hole.minZ && centerZ < hole.maxZ);
+      if (isHole) {
+        if (open) rects.push(open);
+        open = null;
+      } else if (open) open.maxX = xs[column + 1];
+      else open = { minX: xs[column], maxX: xs[column + 1], minZ: zs[row], maxZ: zs[row + 1] };
+    }
+    if (open) rects.push(open);
+  }
+  return rects.filter((rect) => rect.maxX - rect.minX > 0.01 && rect.maxZ - rect.minZ > 0.01);
+}
+
+/** Caixa do piso com a textura presa ao mundo: os pedaços em volta do fosso continuam o mesmo desenho. */
+function addGroundBox(root: THREE.Group, rect: Rect, top: number, bottom: number, material: THREE.Material) {
+  const geometry = new THREE.BoxGeometry(rect.maxX - rect.minX, top - bottom, rect.maxZ - rect.minZ);
+  geometry.translate((rect.minX + rect.maxX) / 2, (top + bottom) / 2, (rect.minZ + rect.maxZ) / 2);
+  const position = geometry.getAttribute("position");
+  const normal = geometry.getAttribute("normal");
+  const uv = geometry.getAttribute("uv");
+  for (let vertex = 0; vertex < position.count; vertex++) {
+    const isTop = Math.abs(normal.getY(vertex)) > 0.5;
+    const x = position.getX(vertex);
+    const z = position.getZ(vertex);
+    uv.setXY(vertex, isTop ? x / 6 : (x + z) / 6, isTop ? -z / 6 : position.getY(vertex) / 6);
+  }
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.receiveShadow = true;
+  root.add(mesh);
+}
+
+const pitFloorMaterial = litMaterial({ color: 0x4a4e58, roughness: 0.95 });
+const pitWallMaterial = litMaterial({ color: 0x8c909b, roughness: 0.9 });
+
+/**
+ * Rampa rebaixada das docas: fundo plano junto da parede, onde o caminhão encosta de ré com o baú no nível do galpão,
+ * rampa de subida até o pátio, muros de arrimo nas laterais e guarda-corpo na borda.
+ */
+const CONTAINER_HEIGHT_M = 2.59;
+const MASONRY_HEIGHT_M = 3;
+const CONTAINER_SHEET_M = 0.12;
+const CONTAINER_RIBS_PER_METER = 3.5;
+const containerDarkTrim = litMaterial({ color: 0x23262c, roughness: 0.5, metalness: 0.5 });
+const containerGlass = litMaterial({ color: 0xa9d3e6, roughness: 0.08, metalness: 0.2, transparent: true, opacity: 0.32, depthWrite: false });
+let containerRibs: THREE.CanvasTexture | null = null;
+
+/** Chapa ondulada do contêiner na cor pedida; as ondas se repetem pelo comprimento do trecho de parede. */
+function containerSheetMaterial(color: THREE.Color, length: number): THREE.MeshStandardMaterial {
+  if (!containerRibs) {
+    const canvas = document.createElement("canvas");
+    canvas.width = 32;
+    canvas.height = 4;
+    const context = canvas.getContext("2d")!;
+    const gradient = context.createLinearGradient(0, 0, 32, 0);
+    // Sombra leve na onda: mais escura, o contêiner branco saía cinza.
+    gradient.addColorStop(0, "#dcdcdc");
+    gradient.addColorStop(0.25, "#ffffff");
+    gradient.addColorStop(0.5, "#f3f3f3");
+    gradient.addColorStop(0.75, "#e6e6e6");
+    gradient.addColorStop(1, "#dcdcdc");
+    context.fillStyle = gradient;
+    context.fillRect(0, 0, 32, 4);
+    containerRibs = canvasTexture(canvas);
+  }
+  const map = containerRibs.clone();
+  map.repeat.set(Math.max(1, Math.round(length * CONTAINER_RIBS_PER_METER)), 1);
+  map.needsUpdate = true;
+  const material = litMaterial({ color, map, roughness: 0.6, metalness: 0.15 });
+  material.userData.ownsMap = true;
+  return material;
+}
+
+/** Valeta de inspeção: paredes e fundo do fosso, degraus numa ponta e a faixa amarela em volta da boca. */
+function buildServicePit(root: THREE.Group, pit: SiteRect, materials: StationMaterials) {
+  const top = 0.24;
+  const floorY = top - SERVICE_PIT.depth;
+  const sizeX = pit.maxX - pit.minX;
+  const sizeZ = pit.maxZ - pit.minZ;
+  const centerX = (pit.minX + pit.maxX) / 2;
+  const centerZ = (pit.minZ + pit.maxZ) / 2;
+  const isAlongX = sizeX > sizeZ;
+  const lining = 0.06;
+  addBox(root, sizeX, 0.1, sizeZ, pitFloorMaterial, centerX, floorY - 0.05, centerZ);
+  ([[-1, 0], [1, 0], [0, -1], [0, 1]] as const).forEach(([sideX, sideZ]) => {
+    addBox(root, sideX ? lining : sizeX, SERVICE_PIT.depth, sideX ? sizeZ : lining, pitWallMaterial, centerX + (sideX * (sizeX - lining)) / 2, floorY + SERVICE_PIT.depth / 2, centerZ + (sideZ * (sizeZ - lining)) / 2);
+    // Faixa de segurança em volta da boca do fosso, por cima do piso.
+    addBox(root, sideX ? 0.12 : sizeX + 0.24, 0.03, sideX ? sizeZ + 0.24 : 0.12, materials.hazard, centerX + sideX * (sizeX / 2 + 0.06), top + 0.05, centerZ + sideZ * (sizeZ / 2 + 0.06));
+  });
+  // Escada na ponta de menor coordenada: cinco degraus descendo para o meio do fosso.
+  const steps = 5;
+  const tread = 0.28;
+  const rise = SERVICE_PIT.depth / (steps + 1);
+  for (let step = 0; step < steps; step++) {
+    const height = SERVICE_PIT.depth - rise * (step + 1);
+    const along = (isAlongX ? pit.minX : pit.minZ) + lining + tread * (step + 0.5);
+    addBox(root, isAlongX ? tread : sizeX - lining * 2, height, isAlongX ? sizeZ - lining * 2 : tread, pitWallMaterial, isAlongX ? along : centerX, floorY + height / 2, isAlongX ? centerZ : along);
+  }
+}
+
+function buildDockPit(root: THREE.Group, pit: DockPit, materials: StationMaterials) {
+  const floorY = DOCK_PIT_FLOOR_Y;
+  const groundTop = floorY + DOCK_PIT_DEPTH;
+  const isAlongX = pit.outZ !== 0;
+  const out = isAlongX ? pit.outZ : pit.outX;
+  const wallLine = out > 0 ? (isAlongX ? pit.minZ : pit.minX) : isAlongX ? pit.maxZ : pit.maxX;
+  const alongMin = isAlongX ? pit.minX : pit.minZ;
+  const alongMax = isAlongX ? pit.maxX : pit.maxZ;
+  const width = alongMax - alongMin;
+  const alongCenter = (alongMin + alongMax) / 2;
+  /** Ponto do fosso: `distance` metros para fora da parede, no meio da largura. */
+  const at = (distance: number, along = alongCenter) => (isAlongX ? { x: along, z: wallLine + out * distance } : { x: wallLine + out * distance, z: along });
+  const box = (sizeAlong: number, height: number, sizeOut: number, material: THREE.Material, distance: number, y: number, along = alongCenter) => {
+    const point = at(distance, along);
+    return addBox(root, isAlongX ? sizeAlong : sizeOut, height, isAlongX ? sizeOut : sizeAlong, material, point.x, y, point.z);
+  };
+  const length = DOCK_PIT_FLAT + DOCK_PIT_RAMP;
+  // Fundo do fosso até a base do casco, e o muro de arrimo debaixo das docas.
+  box(width, floorY + 1.4, length, pitFloorMaterial, length / 2, (floorY - 1.4) / 2);
+  box(width, DOCK_PIT_DEPTH, 0.15, pitWallMaterial, 0.075, floorY + DOCK_PIT_DEPTH / 2);
+  // Rampa: uma laje inclinada do fundo até o pátio.
+  const slope = Math.atan2(DOCK_PIT_DEPTH, DOCK_PIT_RAMP);
+  const rampLength = Math.hypot(DOCK_PIT_RAMP, DOCK_PIT_DEPTH);
+  const ramp = box(width, 0.3, rampLength, pitFloorMaterial, DOCK_PIT_FLAT + DOCK_PIT_RAMP / 2, floorY + DOCK_PIT_DEPTH / 2 - 0.15 / Math.cos(slope));
+  if (isAlongX) ramp.rotation.x = -out * slope;
+  else ramp.rotation.z = out * slope;
+  // Muros de arrimo nas laterais, com a faixa amarela e o guarda-corpo em cima.
+  [alongMin + 0.15, alongMax - 0.15].forEach((along) => {
+    box(0.3, DOCK_PIT_DEPTH + 0.05, length, pitWallMaterial, length / 2, floorY + (DOCK_PIT_DEPTH + 0.05) / 2, along);
+    box(0.32, 0.04, length, materials.hazard, length / 2, groundTop + 0.04, along);
+    const rail = at(DOCK_PIT_FLAT / 2, along);
+    addTube(root, DOCK_PIT_FLAT, 0.08, materials.rail, rail.x, groundTop + 1.05, rail.z, !isAlongX);
+    [0.5, DOCK_PIT_FLAT / 2, DOCK_PIT_FLAT - 0.5].forEach((distance) => box(0.08, 1, 0.08, materials.rail, distance, groundTop + 0.5, along));
+  });
+}
+
+/** Cor do portão por quem passa: pessoas, veículos ou os dois. */
+const GATE_COLORS = { people: 0x3de0f0, vehicles: 0xffa53d, both: 0x43d17a } as const;
+
+/** Portão do terreno: duas colunas e uma faixa luminosa no alto, na cor de quem passa. */
+/** Portão: dois pilares, a viga com a faixa de luz da cor do uso e a faixa zebrada no chão. Gira para o lado de fora. */
+function buildGate(root: THREE.Group, gate: StationLayout["gates"][number], materials: StationMaterials, height: number) {
+  const holder = new THREE.Group();
+  holder.position.set(gate.x, 0, gate.z);
+  holder.rotation.y = Math.atan2(gate.outX, gate.outZ);
+  root.add(holder);
+  const glow = glowMaterial({ color: GATE_COLORS[gate.use] });
+  const width = gate.width;
+  [-1, 1].forEach((side) => {
+    addBox(holder, 0.35, height, 0.35, materials.wall, side * (width / 2 + 0.2), height / 2, 0);
+    addBox(holder, 0.38, 0.12, 0.38, glow, side * (width / 2 + 0.2), height + 0.06, 0);
+  });
+  addBox(holder, width + 0.75, 0.22, 0.3, materials.wall, 0, height - 0.05, 0);
+  addBox(holder, width + 0.4, 0.08, 0.32, glow, 0, height - 0.2, 0);
+  addBox(holder, width, 0.05, 0.6, materials.hazard, 0, 0.25, 0);
+}
+
+/** Nome da sala desenhado numa placa (RF-38): no piso ou na parede do fundo. */
+function nameMaterial(text: string, color: string): THREE.MeshBasicMaterial {
+  const material = new THREE.MeshBasicMaterial({ map: nameTexture(text, color), transparent: true, depthWrite: false });
+  material.userData.ownsMap = true;
+  return material;
+}
+
+function nameTexture(text: string, color: string): THREE.CanvasTexture {
+  const canvas = document.createElement("canvas");
+  canvas.width = 1024;
+  canvas.height = 192;
+  const context = canvas.getContext("2d")!;
+  context.font = "bold 120px system-ui, sans-serif";
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  context.fillStyle = color;
+  context.fillText(text.toUpperCase().slice(0, 18), 512, 100, 980);
+  return canvasTexture(canvas, false);
+}
+
+/** Cor mais escura para o desenho do piso escolhido (o mesmo par de cores dos tipos de sala). */
+function shade(color: string, amount: number): string {
+  return `#${new THREE.Color(color).lerp(new THREE.Color(0x000000), amount).getHexString()}`;
+}
+
+/** Parede da sala no sistema dela: onde fica e para que lado é "dentro". */
+interface LocalWallSpec {
+  wall: LocalWall;
+  axis: "x" | "z";
+  offset: number;
+  length: number;
+  inward: 1 | -1;
+}
+
+function buildRoom(root: THREE.Group, room: RoomLayout, materials: StationMaterials, paint: StationSite["paint"]): RoomVisual {
   const kind = ROOM_KINDS[room.kind];
   const group = new THREE.Group();
   group.position.set(room.cx, 0, room.cz);
+  group.rotation.y = roomYaw(room);
   root.add(group);
   const rimMaterial = litMaterial({ color: new THREE.Color(kind.color) });
 
-  const floorMap = drawFloorTexture(kind.floor);
-  floorMap.repeat.set(room.width / 7, ROOM_DEPTH / 7);
-  const floorTop = litMaterial({ color: 0xffffff, map: floorMap, roughness: 0.6, metalness: 0.05 });
+  const appearance = room.config?.appearance ?? {};
+  // "Sem piso": o pátio aparece por dentro da sala (RF-38).
+  let floorTop: THREE.MeshStandardMaterial;
+  if (appearance.floorStyle === "none") {
+    floorTop = materials.hall.clone();
+    floorTop.map = materials.hall.map!.clone();
+    floorTop.map.repeat.set(room.width / 6, room.depth / 6);
+  } else {
+    const floorColors: readonly [string, string] = appearance.floorColor ? [appearance.floorColor, shade(appearance.floorColor, 0.18)] : [kind.floor[1], kind.floor[2]];
+    const floorMap = drawFloorTexture([appearance.floorStyle ?? kind.floor[0], ...floorColors]);
+    floorMap.repeat.set(room.width / 7, room.depth / 7);
+    floorTop = litMaterial({ color: 0xffffff, map: floorMap, roughness: 0.6, metalness: 0.05 });
+  }
   floorTop.userData.ownsMap = true;
-  addBox(group, room.width, 0.5, ROOM_DEPTH, [materials.dark, materials.dark, floorTop, materials.dark, materials.dark, materials.dark], 0, 0, 0);
+  const isBare = room.isBare === true;
+  const isContainer = room.isContainer === true;
+  // Alvenaria: parede lisa pintada (a cor do terreno, se a sala não tiver a dela), sem longarinas nem teto próprio.
+  const isMasonry = isContainer && appearance.shell === "masonry";
+  const shellHeight = appearance.height ?? (isMasonry ? MASONRY_HEIGHT_M : CONTAINER_HEIGHT_M);
+  const masonryColor = new THREE.Color(appearance.wallColor ?? paint?.wall ?? "#ffffff");
+  const masonryWall = isMasonry ? litMaterial({ color: masonryColor, roughness: 0.85 }) : null;
+  // As paredes viradas para a câmera da vista de cima somem quando o personagem entra (e no mapa), como um telhado.
+  const masonryFade = isMasonry ? litMaterial({ color: masonryColor, roughness: 0.85, transparent: true }) : null;
+  const containerColor = new THREE.Color(appearance.wallColor ?? CONTAINER_DEFAULT_COLOR);
+  const isGlassFront = appearance.front === "glass";
+  const isSolidFront = appearance.front === "solid";
+  // Longarinas, cantos e caixilhos na cor do contêiner, um pouco mais escura; a porta de correr tem alumínio escuro.
+  const containerTrim = litMaterial({ color: containerColor.clone().multiplyScalar(0.82), roughness: 0.6, metalness: 0.35 });
+  const doorTrim = isGlassFront || isSolidFront ? containerTrim : containerDarkTrim;
+  // Porta fechada (banheiro, depósito): folha lisa na cor do contêiner, um pouco mais escura.
+  const solidLeaf = isSolidFront ? litMaterial({ color: containerColor.clone().multiplyScalar(0.9), roughness: 0.6, metalness: 0.2 }) : null;
+  // Contêiner dentro de um terreno com padrão de pintura leva a mesma faixa na parte de baixo.
+  const bandHeight = isContainer && paint?.band ? (paint.bandHeight ?? DEFAULT_BAND_HEIGHT_M) : 0;
+  const bandMaterial = bandHeight > 0 ? litMaterial({ color: paint!.band, roughness: 0.6, metalness: 0.25 }) : null;
+  let enterWash: THREE.MeshBasicMaterial | undefined;
+  if (isBare) {
+    enterWash = new THREE.MeshBasicMaterial({ color: new THREE.Color(kind.color), transparent: true, opacity: 0, depthWrite: false });
+    const wash = new THREE.Mesh(new THREE.PlaneGeometry(room.width, room.depth), enterWash);
+    wash.rotation.x = -Math.PI / 2;
+    wash.position.y = 0.3;
+    wash.renderOrder = 2;
+    group.add(wash);
+  } else if (!(room.isContainer && appearance.floorStyle === "none")) {
+    // Módulo (contêiner ou alvenaria) com "Sem piso" fica direto no chão do terreno, sem a placa de piso da sala.
+    addBox(group, room.width, 0.5, room.depth, [materials.dark, materials.dark, floorTop, materials.dark, materials.dark, materials.dark], 0, 0, 0);
+  }
+  const wallMaterial = appearance.wallColor ? litMaterial({ color: new THREE.Color(appearance.wallColor), roughness: 0.7, metalness: 0.15 }) : materials.wall;
+  const wallLowMaterial = appearance.wallColor
+    ? litMaterial({ color: new THREE.Color(appearance.wallColor).lerp(new THREE.Color(0xffffff), 0.2), roughness: 0.7, metalness: 0.15 })
+    : materials.wallLow;
 
   const towardDoor = room.towardDoor;
   const halfWidth = room.width / 2;
-  const halfDepth = ROOM_DEPTH / 2;
+  const halfDepth = room.depth / 2;
 
-  // casco do módulo
-  addBox(group, room.width + 0.7, 1.3, ROOM_DEPTH + 0.7, materials.hull, 0, -0.75, 0);
-  addBox(group, room.width - 1.2, 0.8, ROOM_DEPTH - 1.2, materials.hullDark, 0, -1.7, 0);
-  addBox(group, room.width + 0.8, 0.16, ROOM_DEPTH + 0.8, rimMaterial, 0, -0.32, 0);
+  // casco do módulo (o setor sem piso fica só com o chão do terreno)
+  if (!isBare && !isContainer) {
+    addBox(group, room.width + 0.7, 1.3, room.depth + 0.7, materials.hull, 0, -0.75, 0);
+    addBox(group, room.width - 1.2, 0.8, room.depth - 1.2, materials.hullDark, 0, -1.7, 0);
+    addBox(group, room.width + 0.8, 0.16, room.depth + 0.8, rimMaterial, 0, -0.32, 0);
+  }
 
-  const walls = [
-    { axis: "x", offset: -halfDepth, length: room.width, hasDoor: towardDoor === -1, inward: 1 },
-    { axis: "x", offset: halfDepth, length: room.width, hasDoor: towardDoor === 1, inward: -1 },
-    { axis: "z", offset: -halfWidth, length: ROOM_DEPTH, hasDoor: false, inward: 1 },
-    { axis: "z", offset: halfWidth, length: ROOM_DEPTH, hasDoor: false, inward: -1 },
-  ] as const;
+  const walls: LocalWallSpec[] = [
+    { wall: towardDoor === 1 ? "back" : "front", axis: "x", offset: -halfDepth, length: room.width, inward: 1 },
+    { wall: towardDoor === 1 ? "front" : "back", axis: "x", offset: halfDepth, length: room.width, inward: -1 },
+    { wall: "left", axis: "z", offset: -halfWidth, length: room.depth, inward: 1 },
+    { wall: "right", axis: "z", offset: halfWidth, length: room.depth, inward: -1 },
+  ];
   const rimY = 0.25 + WALL_HEIGHT + 0.12;
-  walls.forEach((wall) => {
-    const isSouth = wall.axis === "x" && wall.offset > 0;
-    const material = isSouth ? materials.wallLow : materials.wall;
-    const segments: [number, number][] = wall.hasDoor
-      ? [[-wall.length / 2, -DOOR_WIDTH / 2], [DOOR_WIDTH / 2, wall.length / 2]]
-      : [[-wall.length / 2, wall.length / 2]];
-    segments.forEach(([from, to]) => {
+  const doorPanels: THREE.Mesh[] = [];
+  // Área aberta (RF-31): só o piso e a borda colorida, sem parede, coluna nem porta.
+  if (!room.isOpenAir) walls.forEach((wall) => {
+    // Parede virada para a câmera (+z no mundo) fica baixa, para ver dentro da sala.
+    const normal = wall.axis === "x" ? localDirection(room, 0, -wall.inward) : localDirection(room, -wall.inward, 0);
+    const material = normal.z > 0.5 ? wallLowMaterial : wallMaterial;
+    const openings = [
+      ...room.doors.map((door) => ({ wall: door.wall, along: door.along, width: door.width })),
+      ...(room.docks ?? []).map((dock) => ({ wall: dock.wall, along: dock.along, width: DOCK_WIDTH })),
+    ]
+      .filter((opening) => opening.wall === wall.wall)
+      .sort((first, second) => first.along - second.along);
+    const segments: [number, number][] = [];
+    let start = -wall.length / 2;
+    openings.forEach((opening) => {
+      segments.push([start, opening.along - opening.width / 2]);
+      start = opening.along + opening.width / 2;
+    });
+    segments.push([start, wall.length / 2]);
+    segments.filter(([from, to]) => to - from > 0.05).forEach(([from, to]) => {
       const length = to - from;
       const center = (from + to) / 2;
+      if (isContainer) {
+        const isAlongX = wall.axis === "x";
+        const place = (sizeAlong: number, height: number, thickness: number, material: THREE.Material, along: number, y: number) =>
+          addBox(group, isAlongX ? sizeAlong : thickness, height, isAlongX ? thickness : sizeAlong, material, isAlongX ? along : wall.offset, y, isAlongX ? wall.offset : along);
+        if (isGlassFront && room.doors.some((door) => door.wall === wall.wall)) {
+          // Frente toda de vidro: panos fixos de até 1,5 m, com montante entre eles.
+          const panes = Math.max(1, Math.ceil(length / 1.5));
+          const pane = length / panes;
+          for (let index = 0; index < panes; index++) {
+            place(pane - 0.05, shellHeight - 0.28, 0.03, containerGlass, from + pane * (index + 0.5), 0.25 + shellHeight / 2);
+            place(0.05, shellHeight - 0.28, 0.08, containerTrim, from + pane * index + 0.025, 0.25 + shellHeight / 2);
+          }
+        } else {
+          // Chapa ondulada na cor escolhida. A parede virada para a câmera fica mais clara.
+          const sheet = isMasonry
+            ? normal.z > 0.5 || normal.x > 0.5
+              ? masonryFade!
+              : masonryWall!
+            : containerSheetMaterial(normal.z > 0.5 ? containerColor.clone().lerp(new THREE.Color(0xffffff), 0.18) : containerColor, length);
+          place(length, shellHeight, CONTAINER_SHEET_M, sheet, center, 0.25 + shellHeight / 2);
+          if (bandMaterial) place(length, bandHeight, CONTAINER_SHEET_M + 0.03, bandMaterial, center, 0.25 + bandHeight / 2);
+        }
+        if (!isMasonry) {
+          place(length, 0.14, CONTAINER_SHEET_M + 0.06, containerTrim, center, 0.25 + shellHeight - 0.07);
+          place(length, 0.14, CONTAINER_SHEET_M + 0.06, containerTrim, center, 0.32);
+        }
+        return;
+      }
       if (wall.axis === "x") {
         addBox(group, length, WALL_HEIGHT, 0.4, material, center, 0.25 + WALL_HEIGHT / 2, wall.offset);
         addBox(group, length, 0.08, 0.42, materials.panelLine, center, 0.25 + WALL_HEIGHT * 0.55, wall.offset);
@@ -117,42 +478,203 @@ function buildRoom(root: THREE.Group, room: RoomLayout, materials: StationMateri
       }
     });
   });
-  [[-halfWidth, -halfDepth], [halfWidth, -halfDepth], [-halfWidth, halfDepth], [halfWidth, halfDepth]].forEach(([x, z]) => {
-    addCylinder(group, 0.38, 0.38, WALL_HEIGHT + 0.3, rimMaterial, x, 0.25 + (WALL_HEIGHT + 0.3) / 2, z, 16);
-  });
+  if (isBare) {
+    // Sem meio-fio: nada marca o setor até alguém entrar.
+  } else if (room.isOpenAir) {
+    // Meio-fio na cor do tipo de sala: marca a área sem fechar a passagem.
+    walls.forEach((wall) => {
+      if (wall.axis === "x") addBox(group, wall.length, 0.12, 0.25, rimMaterial, 0, 0.3, wall.offset + wall.inward * 0.12);
+      else addBox(group, 0.25, 0.12, wall.length, rimMaterial, wall.offset + wall.inward * 0.12, 0.3, 0);
+    });
+  } else {
+    [[-halfWidth, -halfDepth], [halfWidth, -halfDepth], [-halfWidth, halfDepth], [halfWidth, halfDepth]].forEach(([x, z]) => {
+      if (isContainer) {
+        addBox(group, isMasonry ? 0.14 : 0.2, shellHeight, isMasonry ? 0.14 : 0.2, masonryWall ?? containerTrim, x, 0.25 + shellHeight / 2, z);
+        if (bandMaterial) addBox(group, 0.22, bandHeight, 0.22, bandMaterial, x, 0.25 + bandHeight / 2, z);
+      }
+      else addCylinder(group, 0.38, 0.38, WALL_HEIGHT + 0.3, rimMaterial, x, 0.25 + (WALL_HEIGHT + 0.3) / 2, z, 16);
+    });
+    const frameMaterial = litMaterial({ color: 0xb7bdd6 });
+    room.doors.forEach((door) => {
+      const wall = walls.find((candidate) => candidate.wall === door.wall)!;
+      // Porta montada como se a parede fosse a da frente e depois virada para a parede dela.
+      const holder = new THREE.Group();
+      if (wall.axis === "x") holder.position.set(door.along, 0, wall.offset);
+      else {
+        holder.position.set(wall.offset, 0, door.along);
+        holder.rotation.y = Math.PI / 2;
+      }
+      group.add(holder);
+      if (isContainer) {
+        const top = 0.25 + shellHeight;
+        const leafHeight = 2.2;
+        const leafY = 0.27 + leafHeight / 2;
+        const headerY = 0.27 + leafHeight + 0.05;
+        [-1, 1].forEach((side) => addBox(holder, 0.07, leafHeight + 0.1, 0.14, doorTrim, side * (door.width / 2 + 0.035), leafY + 0.05, 0));
+        addBox(holder, door.width + 0.14, 0.1, 0.14, doorTrim, 0, headerY, 0);
+        // Acima da porta: bandeira de vidro na frente toda de vidro; chapa e longarina na porta de correr.
+        const lintel = top - (headerY + 0.05);
+        if (isGlassFront) addBox(holder, door.width, lintel - 0.14, 0.03, containerGlass, 0, headerY + 0.05 + (lintel - 0.14) / 2, 0);
+        else addBox(holder, door.width, lintel, CONTAINER_SHEET_M, masonryWall ?? containerSheetMaterial(containerColor, door.width), 0, headerY + 0.05 + lintel / 2, 0);
+        if (!isMasonry) addBox(holder, door.width, 0.14, CONTAINER_SHEET_M + 0.06, containerTrim, 0, top - 0.07, 0);
+        if (!isGlassFront && !isSolidFront && !isMasonry) {
+          // Folha de chapa que desliza por cima da porta de vidro: fica aberta, estacionada ao lado, no trilho de fora.
+          const outward = -wall.inward * 0.13;
+          const towardMiddle = (door.along <= 0 ? 1 : -1) * (wall.axis === "x" ? 1 : -1);
+          addBox(holder, door.width * 2 + 0.3, 0.08, 0.08, containerDarkTrim, towardMiddle * (door.width / 2), headerY + 0.12, outward);
+          addBox(holder, door.width, leafHeight + 0.1, 0.05, containerSheetMaterial(containerColor.clone().multiplyScalar(0.92), door.width), towardMiddle * (door.width + 0.05), leafY + 0.03, outward);
+        }
+        [-1, 1].forEach((side) => {
+          const leafWidth = door.width / 2;
+          const panel = addBox(holder, leafWidth, leafHeight, solidLeaf ? 0.05 : 0.03, solidLeaf ?? containerGlass, (side * door.width) / 4, leafY, 0);
+          // Caixilho da folha, preso nela: anda junto quando a porta abre.
+          [-1, 1].forEach((edge) => addBox(panel, 0.05, leafHeight, 0.06, doorTrim, edge * (leafWidth / 2 - 0.025), 0, 0));
+          [-1, 1].forEach((edge) => addBox(panel, leafWidth, 0.06, 0.06, doorTrim, 0, edge * (leafHeight / 2 - 0.03), 0));
+          panel.userData.closedX = (side * door.width) / 4;
+          panel.userData.travel = door.width / 2 - 0.08;
+          panel.userData.side = side;
+          panel.userData.doorX = door.x;
+          panel.userData.doorZ = door.z;
+          doorPanels.push(panel);
+        });
+        return;
+      }
+      [-1, 1].forEach((side) => addBox(holder, 0.3, 2.3, 0.6, frameMaterial, side * (door.width / 2 + 0.15), 1.4, 0));
+      addBox(holder, door.width + 0.6, 0.3, 0.6, frameMaterial, 0, 2.55, 0);
+      [-1, 1].forEach((side) => {
+        const panel = addBox(holder, door.width / 2, 1.9, 0.14, materials.doorPanel, (side * door.width) / 4, 1.2, 0);
+        panel.userData.closedX = (side * door.width) / 4;
+        panel.userData.travel = door.width / 2 + 0.05;
+        panel.userData.side = side;
+        panel.userData.doorX = door.x;
+        panel.userData.doorZ = door.z;
+        doorPanels.push(panel);
+      });
+    });
+  }
 
-  const doorZ = towardDoor * halfDepth;
-  const frameMaterial = litMaterial({ color: 0xb7bdd6 });
-  [-1, 1].forEach((side) => addBox(group, 0.3, 2.3, 0.6, frameMaterial, side * (DOOR_WIDTH / 2 + 0.15), 1.4, doorZ));
-  addBox(group, DOOR_WIDTH + 0.6, 0.3, 0.6, frameMaterial, 0, 2.55, doorZ);
-  const doorPanels = [-1, 1].map((side) => {
-    const panel = addBox(group, DOOR_WIDTH / 2, 1.9, 0.14, materials.doorPanel, (side * DOOR_WIDTH) / 4, 1.2, doorZ);
-    panel.userData.closedX = (side * DOOR_WIDTH) / 4;
-    panel.userData.side = side;
-    return panel;
-  });
+  if (!room.isOpenAir) (room.docks ?? []).forEach((dock) => buildDock(group, walls.find((candidate) => candidate.wall === dock.wall)!, dock.along, materials));
 
-  // ponte até o corredor
-  const bridgeLength = ROOM_GAP_Z + 0.5;
-  const bridgeZ = (room.doorWallZ + room.hallEdgeZ) / 2;
-  addBox(root, DOOR_WIDTH + 0.6, 0.36, bridgeLength, materials.hall, room.cx, 0.04, bridgeZ);
-  addBox(root, DOOR_WIDTH + 0.2, 0.9, bridgeLength - 0.2, materials.hullDark, room.cx, -0.6, bridgeZ);
-  [-1, 1].forEach((side) => {
-    addBox(root, 0.22, 0.5, bridgeLength, materials.wallLow, room.cx + side * (DOOR_WIDTH / 2 + 0.2), 0.45, bridgeZ);
-    addTube(root, bridgeLength, 0.1, materials.rail, room.cx + side * (DOOR_WIDTH / 2 + 0.2), 0.75, bridgeZ, false);
-  });
-  [room.doorWallZ + towardDoor * 0.35, room.hallEdgeZ - towardDoor * 0.3].forEach((z) =>
-    addBox(root, DOOR_WIDTH, 0.05, 0.4, materials.hazard, room.cx, 0.24, z),
-  );
+  // ponte até o corredor (fileiras): a porta fica a um vão do corredor
+  room.doors
+    .filter((door) => door.outsideReach > 1)
+    .forEach((door) => {
+      const bridgeLength = door.outsideReach - 0.4 + 0.5;
+      const bridgeZ = door.z + door.outZ * (door.outsideReach - 0.4) / 2;
+      addBox(root, DOOR_WIDTH + 0.6, 0.36, bridgeLength, materials.hall, door.x, 0.04, bridgeZ);
+      addBox(root, DOOR_WIDTH + 0.2, 0.9, bridgeLength - 0.2, materials.hullDark, door.x, -0.6, bridgeZ);
+      [-1, 1].forEach((side) => {
+        addBox(root, 0.22, 0.5, bridgeLength, materials.wallLow, door.x + side * (DOOR_WIDTH / 2 + 0.2), 0.45, bridgeZ);
+        addTube(root, bridgeLength, 0.1, materials.rail, door.x + side * (DOOR_WIDTH / 2 + 0.2), 0.75, bridgeZ, false);
+      });
+      [door.z + door.outZ * 0.35, door.z + door.outZ * (door.outsideReach - 0.4 - 0.3)].forEach((z) =>
+        addBox(root, DOOR_WIDTH, 0.05, 0.4, materials.hazard, door.x, 0.24, z),
+      );
+    });
 
-  const furnished = furnishRoom({ room, group, materials, library, obstacles });
-  return { layout: room, group, floorMaterial: floorTop, doorPanels, screens: furnished.screens, ring: furnished.ring, spinner: furnished.spinner, doorOpen: 0, enterGlow: 0 };
+  if (appearance.namePlace === "floor" || (appearance.namePlace === "wall" && room.isOpenAir)) {
+    const label = new THREE.Mesh(
+      new THREE.PlaneGeometry(Math.min(room.width - 1.5, 9), Math.min(room.width - 1.5, 9) * 0.1875),
+      nameMaterial(room.name, "rgba(255,255,255,0.85)"),
+    );
+    // No mundo, não no grupo girado da sala: o texto fica sempre de frente para a câmera.
+    label.rotation.x = -Math.PI / 2;
+    const spot = localToWorld(room, 0, fromBackZ(room, room.depth / 2));
+    label.position.set(spot.x, 0.27, spot.z);
+    root.add(label);
+  } else if (appearance.namePlace === "wall") {
+    const width = Math.min(room.width - 2, 8);
+    const label = new THREE.Mesh(
+      new THREE.PlaneGeometry(width, width * 0.1875),
+      nameMaterial(room.name, "#ffffff"),
+    );
+    // Parede do fundo virada para a câmera: a placa vai por fora, senão o texto sairia espelhado.
+    const isBackFacingCamera = localDirection(room, 0, room.towardDoor).z < -0.5;
+    const facing = room.towardDoor > 0 ? 0 : Math.PI;
+    label.rotation.y = isBackFacingCamera ? facing + Math.PI : facing;
+    label.position.set(0, 1.75, fromBackZ(room, isBackFacingCamera ? -0.23 : 0.23));
+    group.add(label);
+  }
+
+  // Os móveis são itens da estação (spec 0131, seção 15): a sala só tem piso, paredes e portas.
+  let roof: RoofVisual | undefined;
+  if (isMasonry) roof = { rect: { minX: room.cx - room.halfX, maxX: room.cx + room.halfX, minZ: room.cz - room.halfZ, maxZ: room.cz + room.halfZ }, material: masonryFade!, opacity: 1, margin: 0 };
+  else if (isContainer) {
+    // Teto de chapa: na cor do contêiner, ou zinco natural quando o terreno tem padrão de pintura (o teto não se pinta).
+    // O motor o deixa transparente com o personagem dentro e no mapa.
+    const roofMaterial = containerSheetMaterial(paint ? new THREE.Color(0xc9ced3) : containerColor.clone().multiplyScalar(0.9), room.width);
+    roofMaterial.transparent = true;
+    addBox(group, room.width + 0.1, 0.08, room.depth + 0.1, roofMaterial, 0, 0.25 + shellHeight + 0.04, 0);
+    roof = { rect: { minX: room.cx - room.halfX, maxX: room.cx + room.halfX, minZ: room.cz - room.halfZ, maxZ: room.cz + room.halfZ }, material: roofMaterial, opacity: 1, margin: 0 };
+  }
+  return { layout: room, group, floorMaterial: floorTop, enterWash, roof, doorPanels, doorOpen: 0, enterGlow: 0 };
 }
 
-export function buildStation(layout: StationLayout, materials: StationMaterials, library: ModelLibrary): BuiltStation {
+const dockFrameMaterial = litMaterial({ color: 0x3b3f4a });
+const dockSealMaterial = litMaterial({ color: 0x1c1d22, roughness: 0.95 });
+const dockShutterMaterial = litMaterial({ color: 0x9aa3b5, metalness: 0.4, roughness: 0.5 });
+const dockBumperMaterial = litMaterial({ color: 0x111111, roughness: 0.9 });
+const dockLevelerMaterial = litMaterial({ color: 0x6b7280, metalness: 0.6, roughness: 0.45 });
+
+/**
+ * Doca de caminhão (spec 0134, seção 8): vão largo na parede com batentes, vedação de lona, porta de enrolar levantada,
+ * para-choques de borracha do lado de fora, nivelador no piso e faixa zebrada na frente. Montada como na parede da
+ * frente (fora = +z) e virada para a parede dela, igual à porta.
+ */
+function buildDock(group: THREE.Group, wall: LocalWallSpec, along: number, materials: StationMaterials) {
+  const holder = new THREE.Group();
+  const outward = -wall.inward;
+  if (wall.axis === "x") {
+    holder.position.set(along, 0, wall.offset);
+    if (outward < 0) holder.rotation.y = Math.PI;
+  } else {
+    holder.position.set(wall.offset, 0, along);
+    holder.rotation.y = outward > 0 ? Math.PI / 2 : -Math.PI / 2;
+  }
+  group.add(holder);
+  const halfWidth = DOCK_WIDTH / 2;
+  // A doca passa da altura da parede: o vão livre (abaixo da lona e da porta de enrolar) é maior que a porta do baú.
+  const top = DOCK_HEADER_TOP;
+  [-1, 1].forEach((side) => {
+    // Batente largo e fundo: cobre a ponta da parede e do tubo da borda, sem faces coladas piscando.
+    addBox(holder, 0.3, top - 0.25, 0.6, dockFrameMaterial, side * (halfWidth + 0.1), 0.25 + (top - 0.25) / 2, 0);
+    addBox(holder, 0.22, DOCK_DOOR_HEIGHT, 0.25, dockSealMaterial, side * (halfWidth - 0.16), 0.25 + DOCK_DOOR_HEIGHT / 2, 0.43);
+    // Para-choques no muro do fosso, na altura da traseira do baú.
+    addBox(holder, 0.25, 0.35, 0.18, dockBumperMaterial, side * (halfWidth - 0.45), 0.05, 0.4);
+  });
+  addBox(holder, DOCK_WIDTH + 0.5, 0.5, 0.6, dockFrameMaterial, 0, top - 0.25, 0);
+  addBox(holder, DOCK_WIDTH - 0.3, 0.22, 0.25, dockSealMaterial, 0, top - 0.62, 0.43);
+  // Porta de enrolar levantada: o rolo no alto, com um palmo de lâmina à mostra.
+  addCylinder(holder, 0.22, 0.22, DOCK_WIDTH, dockShutterMaterial, 0, top - 0.55, -0.1, 16).rotation.z = Math.PI / 2;
+  addBox(holder, DOCK_WIDTH - 0.1, 0.25, 0.05, dockShutterMaterial, 0, top - 0.85, -0.1);
+  addBox(holder, DOCK_WIDTH - 0.6, 0.04, 1.6, dockLevelerMaterial, 0, 0.27, -0.55);
+  // Aba do nivelador: entra pelo vão da porta do baú (mais estreita que o baú da van) e apoia no piso dele.
+  addBox(holder, 1.5, 0.03, 0.75, dockLevelerMaterial, 0, 0.265, 0.6);
+  addBox(holder, DOCK_WIDTH, 0.03, 0.45, materials.hazard, 0, 0.265, -1.6);
+}
+
+export function buildStation(layout: StationLayout, materials: StationMaterials): BuiltStation {
   const root = new THREE.Group();
-  const obstacles: Obstacle[] = [];
-  buildHall(root, layout, materials);
-  const rooms = layout.rooms.map((room) => buildRoom(root, room, materials, library, obstacles));
-  return { root, rooms, obstacles };
+  // Ninguém anda por cima do fosso das docas.
+  const obstacles: Obstacle[] = layout.mode === "free" ? [...dockPits(layout.rooms), ...servicePits(layout.rooms)].map((pit) => ({ x: (pit.minX + pit.maxX) / 2, z: (pit.minZ + pit.maxZ) / 2, halfWidth: (pit.maxX - pit.minX) / 2, halfDepth: (pit.maxZ - pit.minZ) / 2 })) : [];
+  let roofs: RoofVisual[] = [];
+  if (layout.mode === "rows") buildHall(root, layout, materials);
+  else if (layout.site) {
+    const pits = dockPits(layout.rooms);
+    const valetas = servicePits(layout.rooms);
+    const holes = [...pits, ...valetas];
+    const site = buildSite(root, layout.site, layout.gates, holes);
+    obstacles.push(...site.obstacles);
+    roofs = site.roofs;
+    const street = siteStreetRect(layout.site);
+    rectsAround({ minX: street.minX - 0.3, maxX: street.maxX + 0.3, minZ: street.minZ - 0.3, maxZ: street.maxZ + 0.3 }, holes).forEach((rect) =>
+      addBox(root, rect.maxX - rect.minX, 1.3, rect.maxZ - rect.minZ, materials.hull, (rect.minX + rect.maxX) / 2, -0.75, (rect.minZ + rect.maxZ) / 2),
+    );
+    addBox(root, street.maxX - street.minX - 2, 0.7, street.maxZ - street.minZ - 2, materials.hullDark, (street.minX + street.maxX) / 2, -1.6, (street.minZ + street.maxZ) / 2);
+    // No terreno com muro o portão é só o vão: sem travessa nem faixa no chão.
+    pits.forEach((pit) => buildDockPit(root, pit, materials));
+    valetas.forEach((pit) => buildServicePit(root, pit, materials));
+  } else buildGround(root, layout, materials);
+  const rooms = layout.rooms.map((room) => buildRoom(root, room, materials, layout.site?.paint));
+  return { root, rooms, obstacles, roofs: [...roofs, ...rooms.flatMap((room) => (room.roof ? [room.roof] : []))] };
 }

@@ -1,17 +1,7 @@
 // Caminho do "Ir até" que desvia dos móveis: A* numa grade sobre o piso e depois corta os cantos desnecessários.
 // Sem Three.js e sem DOM, como o resto de `layout/`. Antes o caminho era só por pontos de porta, em linha reta, e
 // prendia num móvel quando a pessoa saía de um ponto fora do centro da sala.
-import {
-  HALL_WIDTH,
-  PLAYER_RADIUS,
-  ROOM_DEPTH,
-  ROOM_OFFSET_Z,
-  hitsObstacle,
-  isWalkable,
-  type Obstacle,
-  type RoomOpenCheck,
-  type StationLayout,
-} from "./station-layout";
+import { PLAYER_RADIUS, doorOffset, floorAt, isWalkable, type Obstacle, type RoomOpenCheck, type StationLayout } from "./station-layout";
 
 type Point = { x: number; z: number };
 
@@ -29,18 +19,31 @@ interface Grid {
   isFree: Uint8Array;
 }
 
-function buildGrid(layout: StationLayout, obstacles: readonly Obstacle[], isRoomOpen: RoomOpenCheck): Grid {
-  const halfLength = layout.hallLength / 2 + 1;
-  const halfDepth = Math.max(ROOM_OFFSET_Z + ROOM_DEPTH / 2, HALL_WIDTH / 2) + 1;
-  const columns = Math.ceil((halfLength * 2) / CELL_SIZE);
-  const rows = Math.ceil((halfDepth * 2) / CELL_SIZE);
-  const grid: Grid = { columns, rows, originX: -halfLength, originZ: -halfDepth, isFree: new Uint8Array(columns * rows) };
+type CellCheck = (x: number, z: number) => boolean;
+
+/** Grade sobre o terreno: a célula é livre quando o ponto é pisável e nenhum obstáculo (já com a folga) a cobre. */
+function buildGrid(layout: StationLayout, obstacles: readonly Obstacle[], clearance: number, isCellFloor: CellCheck): Grid {
+  const { minX, maxX, minZ, maxZ } = layout.bounds;
+  const columns = Math.ceil((maxX - minX + 2) / CELL_SIZE);
+  const rows = Math.ceil((maxZ - minZ + 2) / CELL_SIZE);
+  const grid: Grid = { columns, rows, originX: minX - 1, originZ: minZ - 1, isFree: new Uint8Array(columns * rows) };
   for (let row = 0; row < rows; row++) {
     for (let column = 0; column < columns; column++) {
       const { x, z } = cellCenter(grid, column, row);
-      grid.isFree[row * columns + column] = isWalkable(layout, x, z, isRoomOpen) && !hitsObstacle(obstacles, x, z, PLAYER_RADIUS) ? 1 : 0;
+      grid.isFree[row * columns + column] = isCellFloor(x, z) ? 1 : 0;
     }
   }
+  // Obstáculos pintados direto na grade: no terreno grande da planta livre, testar cada célula contra cada móvel pesava.
+  obstacles.forEach((box) => {
+    const [fromColumn, fromRow] = cellOf(grid, { x: box.x - box.halfWidth - clearance, z: box.z - box.halfDepth - clearance });
+    const [toColumn, toRow] = cellOf(grid, { x: box.x + box.halfWidth + clearance, z: box.z + box.halfDepth + clearance });
+    for (let row = Math.max(0, fromRow); row <= Math.min(rows - 1, toRow); row++) {
+      for (let column = Math.max(0, fromColumn); column <= Math.min(columns - 1, toColumn); column++) {
+        const { x, z } = cellCenter(grid, column, row);
+        if (Math.abs(x - box.x) < box.halfWidth + clearance && Math.abs(z - box.z) < box.halfDepth + clearance) grid.isFree[row * columns + column] = 0;
+      }
+    }
+  });
   return grid;
 }
 
@@ -202,7 +205,39 @@ function smoothPath(grid: Grid, points: Point[]): Point[] {
  * vai para o ponto livre mais perto. `null` quando não há caminho (destino isolado): quem chama mantém o caminho antigo.
  */
 export function findPath(layout: StationLayout, obstacles: readonly Obstacle[], from: Point, to: Point, isRoomOpen: RoomOpenCheck): Point[] | null {
-  const grid = buildGrid(layout, obstacles, isRoomOpen);
+  return pathOnGrid(buildGrid(layout, obstacles, PLAYER_RADIUS, (x, z) => isWalkable(layout, x, z, isRoomOpen)), from, to);
+}
+
+/** Folga de um veículo: meia largura do carro e um pouco mais. */
+const VEHICLE_CLEARANCE = 1.15;
+
+/**
+ * Caminho de um veículo entre duas salas (RF-33): só pelas duas salas e pelo piso de fora, longe das paredes (exceto em
+ * frente às portas), sem atravessar outra sala e sem passar entre os veículos parados (`obstacles`).
+ */
+export function findVehiclePath(layout: StationLayout, obstacles: readonly Obstacle[], from: Point, to: Point, roomKeys: ReadonlySet<string>): Point[] | null {
+  // Sala aberta (sem parede) do próprio veículo também só se entra e sai pela porta dela, como a garagem de uma oficina.
+  const walledRooms = layout.rooms.filter((room) => !room.isOpenAir || roomKeys.has(room.key));
+  const isCellFloor: CellCheck = (x, z) => {
+    const hit = floorAt(layout, x, z, 1);
+    if (hit === null) return false;
+    if (hit !== "ground") return roomKeys.has(hit.room.key);
+    const isNearWall = walledRooms.some((room) => Math.abs(x - room.cx) <= room.halfX + VEHICLE_CLEARANCE && Math.abs(z - room.cz) <= room.halfZ + VEHICLE_CLEARANCE);
+    if (!isNearWall) return true;
+    // Encostado na parede só em frente a uma porta das duas salas: é por ali que o veículo entra e sai.
+    return walledRooms.some(
+      (room) =>
+        roomKeys.has(room.key) &&
+        room.doors.some((door) => {
+          const { along, across } = doorOffset(door, x, z);
+          return Math.abs(along) <= door.width / 2 && across >= -0.2 && across <= 4;
+        }),
+    );
+  };
+  return pathOnGrid(buildGrid(layout, obstacles, VEHICLE_CLEARANCE, isCellFloor), from, to);
+}
+
+function pathOnGrid(grid: Grid, from: Point, to: Point): Point[] | null {
   const start = nearestFreeCell(grid, from);
   const goal = nearestFreeCell(grid, to);
   if (!start || !goal) return null;
@@ -230,4 +265,30 @@ export function stopShortOf(from: Point, path: Point[], distance: number): Point
     points.pop();
   }
   return [];
+}
+
+/** Quais pontos dá para alcançar a pé a partir de `from`, com todas as salas abertas (validação da planta, RF-34). */
+export function reachableFrom(layout: StationLayout, obstacles: readonly Obstacle[], from: Point, targets: readonly Point[]): boolean[] {
+  const grid = buildGrid(layout, obstacles, PLAYER_RADIUS, (x, z) => isWalkable(layout, x, z));
+  const start = nearestFreeCell(grid, from);
+  if (!start) return targets.map(() => false);
+  const isReached = new Uint8Array(grid.columns * grid.rows);
+  const queue = [start[1] * grid.columns + start[0]];
+  isReached[queue[0]] = 1;
+  for (let head = 0; head < queue.length; head++) {
+    const cell = queue[head];
+    const column = cell % grid.columns;
+    const row = Math.floor(cell / grid.columns);
+    ([[1, 0], [-1, 0], [0, 1], [0, -1]] as const).forEach(([deltaColumn, deltaRow]) => {
+      if (!isFreeCell(grid, column + deltaColumn, row + deltaRow)) return;
+      const next = (row + deltaRow) * grid.columns + column + deltaColumn;
+      if (isReached[next]) return;
+      isReached[next] = 1;
+      queue.push(next);
+    });
+  }
+  return targets.map((target) => {
+    const cell = nearestFreeCell(grid, target);
+    return cell !== null && isReached[cell[1] * grid.columns + cell[0]] === 1;
+  });
 }

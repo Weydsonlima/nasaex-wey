@@ -8,47 +8,37 @@ import type { StationEngine } from "../engine/station-engine";
 import type { StudioPreview } from "../engine/studio-preview";
 import type { CharacterRegion } from "../engine/thumbnail-stage";
 import { LOOK_OPTIONS, type AvatarLook } from "../lib/avatar-look";
+import { personModelOf } from "../lib/people-models";
 import { STUDIO_BACKGROUNDS, STUDIO_POSES, readStudioPreferences, writeStudioPreferences, type StudioPreferences } from "../lib/studio-preferences";
 
-type ColorField = "skin" | "hairColor" | "suit" | "accent" | "outfitColor";
-type ChoiceField = "face" | "helmet" | "top" | "bottom" | "cape";
+type ColorField = "skin" | "hairColor" | "shirt";
+type ChoiceField = "model";
 
+// Pessoa da estação (spec 0142): o modelo traz a roupa; a camisa, a pele e o cabelo mudam de cor.
 const SECTIONS: { title: string; fields: ({ kind: "color"; field: ColorField; label: string } | { kind: "choice"; field: ChoiceField; label: string })[] }[] = [
+  {
+    title: "Roupa",
+    fields: [
+      { kind: "choice", field: "model", label: "Modelo" },
+      { kind: "color", field: "shirt", label: "Cor da camisa" },
+    ],
+  },
   {
     title: "Corpo",
     fields: [
       { kind: "color", field: "skin", label: "Pele" },
-      { kind: "choice", field: "face", label: "Rosto e cabelo" },
       { kind: "color", field: "hairColor", label: "Cor do cabelo" },
-    ],
-  },
-  {
-    title: "Roupa",
-    fields: [
-      { kind: "choice", field: "top", label: "Parte de cima" },
-      { kind: "choice", field: "bottom", label: "Parte de baixo" },
-      { kind: "choice", field: "cape", label: "Por cima" },
-      { kind: "color", field: "outfitColor", label: "Cor da roupa" },
-    ],
-  },
-  {
-    title: "Traje Órbita e acessórios",
-    fields: [
-      { kind: "choice", field: "helmet", label: "Na cabeça" },
-      { kind: "color", field: "suit", label: "Cor do traje" },
-      { kind: "color", field: "accent", label: "Cor do neon" },
     ],
   },
 ];
 
-// Miniatura de cada opção: o próprio personagem vestindo a opção, enquadrado na parte do corpo que ela muda.
-// No rosto, sem capacete, para o cabelo aparecer.
+/** O que está escolhido no visual: modelo e camisa podem faltar nos visuais antigos, que usam o modelo fixo e a cor do traje. */
+const selectedValue = (look: AvatarLook, field: ColorField | ChoiceField) =>
+  field === "model" ? personModelOf(look) : field === "shirt" ? (look.shirt ?? look.suit) : look[field];
+
+// Miniatura de cada modelo: a própria pessoa com as cores escolhidas, de corpo inteiro.
 const THUMBNAIL_FRAMING: Record<ChoiceField, { region: CharacterRegion; preview?: Partial<AvatarLook> }> = {
-  face: { region: "head", preview: { helmet: "sem" } },
-  top: { region: "top" },
-  bottom: { region: "bottom" },
-  cape: { region: "back" },
-  helmet: { region: "head" },
+  model: { region: "full" },
 };
 const THUMBNAILS_PER_TICK = 3;
 
@@ -74,9 +64,6 @@ function useOptionThumbnails(engine: StationEngine, look: AvatarLook) {
   }, [engine, look]);
   return thumbnails;
 }
-
-// Swatch de "cor original" da roupa: mistura das cores do pacote.
-const ORIGINAL_SWATCH = "conic-gradient(#e0832f, #2fa36b, #1469ff, #c23b3b, #e0832f)";
 
 interface AvatarStudioProps {
   engine: StationEngine;
@@ -188,14 +175,14 @@ export function AvatarStudio({ engine, initialLook, onSave, onClose }: AvatarStu
                         <button
                           key={color}
                           type="button"
-                          aria-label={color === "original" ? "Cores originais" : color}
-                          aria-pressed={look[entry.field] === color}
+                          aria-label={color}
+                          aria-pressed={selectedValue(look, entry.field) === color}
                           onClick={() => change({ [entry.field]: color })}
                           className={cn(
                             "size-8 rounded-full border-2 border-white/20 transition",
-                            look[entry.field] === color && "border-white ring-2 ring-white/40",
+                            selectedValue(look, entry.field) === color && "border-white ring-2 ring-white/40",
                           )}
-                          style={{ background: color === "original" ? ORIGINAL_SWATCH : color }}
+                          style={{ background: color }}
                         />
                       ))}
                     </div>
@@ -203,7 +190,7 @@ export function AvatarStudio({ engine, initialLook, onSave, onClose }: AvatarStu
                     <div className="grid grid-cols-3 gap-2">
                       {LOOK_OPTIONS[entry.field].map(([key, label]) => {
                         const thumbnail = thumbnails[`${entry.field}:${key}`];
-                        const isPressed = look[entry.field] === key;
+                        const isPressed = selectedValue(look, entry.field) === key;
                         return (
                           <button
                             key={key}

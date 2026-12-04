@@ -4,7 +4,10 @@ import { useEffect, useState, type ReactNode } from "react";
 import { ExternalLink, Lock, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { ColleagueInfo, StationEngine } from "../engine/station-engine";
-import type { RoomIndicators } from "../hooks/use-orbita-station";
+import { findChatLead, type ProductionCard, type RoomIndicators } from "../hooks/use-orbita-station";
+import type { StationRooms } from "../lib/station-settings";
+import { CarPanel } from "./car-panel";
+import { PostPanel, type PostTarget } from "./station-post-panel";
 import { ROOM_KINDS } from "../layout/room-kinds";
 import type { RoomLayout } from "../layout/station-layout";
 import { formatWait, waitSecondsSince } from "../lib/wait-time";
@@ -14,9 +17,14 @@ import { RoomIndicatorsSection, channelLabel } from "./room-indicators";
 export type SidePanelTarget =
   | { type: "room"; room: RoomLayout }
   | { type: "colleague"; id: string; name: string }
-  | { type: "lead"; id: string; name: string };
+  | { type: "lead"; id: string; name: string }
+  | { type: "car"; id: string; name: string; workspaceId: string; columnId: string; placeText: string; workerName: string | null; workerTitle: string }
+  | ({ type: "post" } & PostTarget);
 
-const TARGET_LABELS: Record<SidePanelTarget["type"], string> = { room: "Sala", colleague: "Colega", lead: "Cliente aguardando" };
+/** Salas cujo painel mostra números lidos dos módulos (spec 0121). */
+const KINDS_WITH_INDICATORS = new Set<RoomLayout["kind"]>(["chat", "terminal", "workspace", "finance", "agenda", "meeting", "sales", "production"]);
+
+const TARGET_LABELS: Record<SidePanelTarget["type"], string> = { room: "Sala", colleague: "Colega", lead: "Cliente aguardando", car: "Veículo", post: "Posto" };
 
 interface StationSidePanelProps {
   engine: StationEngine;
@@ -24,6 +32,16 @@ interface StationSidePanelProps {
   currentRoom: RoomLayout | null;
   appAccess: Readonly<Record<string, boolean>>;
   indicators: RoomIndicators | undefined;
+  /** A última leitura dos indicadores falhou: o painel avisa que os números são da leitura anterior (spec 0135, RF-6). */
+  isIndicatorsStale: boolean;
+  /** Quem edita a estação (Master, ou quem a matriz liberar) também ajusta posição e modelo do veículo. */
+  canEdit: boolean;
+  /** Salas da estação e gravação: o painel do posto e o do veículo mudam a configuração da estação (RF-42, RF-43). */
+  rooms: StationRooms | null;
+  isSaving: boolean;
+  onSaveRooms: (rooms: StationRooms) => void;
+  /** Rascunho do posto ou do veículo, mostrado na estação antes de salvar; `null` volta ao salvo. */
+  onPreviewRooms: (rooms: StationRooms | null) => void;
   onWalkToRoom: (roomKey: string) => void;
   onWalkToColleague: (id: string) => void;
   onPickLead: (leadId: string) => void;
@@ -51,12 +69,36 @@ function useColleagues(engine: StationEngine) {
 }
 
 /** Painel lateral da sala ou do colega (spec 0120, RF-6 e RF-7). Fecha com Esc pela tela da estação. */
-export function StationSidePanel({ engine, target, currentRoom, appAccess, indicators, onWalkToRoom, onWalkToColleague, onPickLead, onClose }: StationSidePanelProps) {
+export function StationSidePanel({
+  engine,
+  target,
+  currentRoom,
+  appAccess,
+  indicators,
+  isIndicatorsStale,
+  canEdit,
+  rooms,
+  isSaving,
+  onSaveRooms,
+  onPreviewRooms,
+  onWalkToRoom,
+  onWalkToColleague,
+  onPickLead,
+  onClose,
+}: StationSidePanelProps) {
   const colleagues = useColleagues(engine);
+  // Veículo ou posto escolhido ganha o anel pulsante na estação enquanto o painel está aberto.
+  const selectionKey = target.type === "car" ? `car:${target.id}` : target.type === "post" ? `post:${target.roomKey}:${target.columnId}` : null;
+  useEffect(() => {
+    if (!selectionKey) return;
+    const [type, first, second] = selectionKey.split(":");
+    engine.setSelection(type === "car" ? { type: "car", cardId: first } : { type: "post", roomKey: first, columnId: second });
+    return () => engine.setSelection(null);
+  }, [engine, selectionKey]);
   const now = useNow();
 
   return (
-    <aside className="pointer-events-auto absolute inset-x-0 bottom-0 z-20 max-h-[70dvh] overflow-y-auto rounded-t-2xl bg-black/80 p-5 backdrop-blur sm:inset-x-auto sm:inset-y-0 sm:right-0 sm:max-h-none sm:w-80 sm:rounded-none">
+    <aside className="pointer-events-auto absolute inset-x-0 bottom-0 z-20 max-h-[70dvh] overflow-y-auto rounded-t-3xl border-t border-primary/60 bg-background/75 p-5 shadow-[0_0_32px_-6px_color-mix(in_oklab,var(--primary)_70%,transparent)] backdrop-blur-xl sm:inset-y-3 sm:right-3 sm:left-auto sm:bottom-3 sm:max-h-none sm:w-80 sm:rounded-3xl sm:border">
       <div className="mb-3 flex items-center justify-between">
         <span className="text-xs uppercase tracking-wider text-white/60">{TARGET_LABELS[target.type]}</span>
         <Button size="sm" variant="ghost" className="text-white/80" onClick={onClose}>
@@ -71,12 +113,47 @@ export function StationSidePanel({ engine, target, currentRoom, appAccess, indic
           isHere={currentRoom?.key === target.room.key}
           appAccess={appAccess}
           onWalkToRoom={onWalkToRoom}
-          indicatorsSection={indicators && <RoomIndicatorsSection kind={target.room.kind} indicators={indicators} now={now} onPickLead={onPickLead} />}
+          indicatorsSection={
+            indicators && (
+              <>
+                <RoomIndicatorsSection kind={target.room.kind} indicators={indicators} now={now} onPickLead={onPickLead} />
+                {target.room.kind === "production" && (
+                  <p className="text-[11px] text-white/50">Gestos dos mecânicos são ilustrativos: só o lugar de cada carro vem do workspace.</p>
+                )}
+                {KINDS_WITH_INDICATORS.has(target.room.kind) && (
+                  <p className="text-[11px] text-white/45">
+                    {isIndicatorsStale ? "Sem conexão: dados de " : "Atualizado às "}
+                    {new Date(indicators.generatedAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}
+                  </p>
+                )}
+              </>
+            )
+          }
         />
       ) : target.type === "colleague" ? (
         <ColleaguePanel colleague={colleagues.find((colleague) => colleague.id === target.id)} name={target.name} onWalkToColleague={onWalkToColleague} />
+      ) : target.type === "post" ? (
+        <PostPanel key={`${target.roomKey}:${target.columnId}`} engine={engine} target={target} rooms={rooms} canEdit={canEdit} isSaving={isSaving} onSave={onSaveRooms} onPreview={onPreviewRooms} />
+      ) : target.type === "car" ? (
+        <CarPanel
+          engine={engine}
+          target={target}
+          card={indicators?.production?.[target.workspaceId]?.cards.find((card) => card.id === target.id)}
+          columnCards={indicators?.production?.[target.workspaceId]?.cards.filter((card) => card.columnId === target.columnId) ?? []}
+          canEdit={canEdit}
+          now={now}
+          rooms={rooms}
+          isSaving={isSaving}
+          onSaveRooms={onSaveRooms}
+          onPreviewRooms={onPreviewRooms}
+          columns={indicators?.production?.[target.workspaceId]?.columns ?? []}
+        />
       ) : (
-        <LeadPanel lead={indicators?.chat?.leads.find((lead) => lead.id === target.id)} name={target.name} now={now} />
+        <LeadPanel
+          lead={findChatLead(indicators, target.id)}
+          name={target.name}
+          now={now}
+        />
       )}
     </aside>
   );
@@ -172,8 +249,11 @@ function ColleaguePanel({ colleague, name, onWalkToColleague }: { colleague: Col
   );
 }
 
-/** Lead da fila do chat (spec 0121, RF-11): só nome curto, canal e espera. A conversa fica no chat. */
-function LeadPanel({ lead, name, now }: { lead: NonNullable<RoomIndicators["chat"]>["leads"][number] | undefined; name: string; now: number }) {
+type ChatBlock = NonNullable<RoomIndicators["chat"]>;
+type PanelLead = ChatBlock["leads"][number] | ChatBlock["servingLeads"][number];
+
+/** Lead da fila ou de um guichê (specs 0121, RF-11, e 0130, RF-5): nome curto, canal, espera e quem atende. */
+function LeadPanel({ lead, name, now }: { lead: PanelLead | undefined; name: string; now: number }) {
   if (!lead) {
     return (
       <div className="space-y-3">
@@ -190,10 +270,17 @@ function LeadPanel({ lead, name, now }: { lead: NonNullable<RoomIndicators["chat
           <span className="text-white/60">Canal: </span>
           {channelLabel(lead.channel)}
         </p>
-        <p>
-          <span className="text-white/60">Esperando há: </span>
-          <b className="tabular-nums">{formatWait(waitSecondsSince(lead.waitingSince, now))}</b>
-        </p>
+        {"attendantName" in lead ? (
+          <p>
+            <span className="text-white/60">Em atendimento com: </span>
+            <b>{lead.attendantName}</b>
+          </p>
+        ) : (
+          <p>
+            <span className="text-white/60">Esperando há: </span>
+            <b className="tabular-nums">{formatWait(waitSecondsSince(lead.waitingSince, now))}</b>
+          </p>
+        )}
       </div>
       <Button asChild className="w-full">
         {/* Aba nova: a estação continua aberta e conectada aos colegas nesta (spec 0120, D-4). */}
@@ -204,3 +291,4 @@ function LeadPanel({ lead, name, now }: { lead: NonNullable<RoomIndicators["chat
     </div>
   );
 }
+

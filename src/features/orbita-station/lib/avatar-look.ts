@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PEOPLE_MODELS, PERSON_MODEL_KEYS } from "./people-models";
 
 export const LOOK_OPTIONS = {
   skin: ["#f6d2b5", "#eca674", "#c98e65", "#a06a45", "#7a4b2e", "#5a3622"],
@@ -11,6 +12,9 @@ export const LOOK_OPTIONS = {
   bottom: [["astronaut", "Calça do traje"], ["Knight", "Grevas"], ["Rogue", "Calça escura"], ["Ranger", "Calça de trilha"], ["Mage", "Calça de mago"], ["Barbarian", "Calça de couro"]],
   cape: [["none", "Nenhuma"], ["Knight", "Capa real"], ["Rogue", "Capa curta"], ["Ranger", "Capa com capuz"], ["Mage", "Manto"]],
   outfitColor: ["original", "#1469ff", "#e0389a", "#2fa36b", "#e0832f", "#8a4fd6", "#c23b3b", "#3a3f63", "#f4f4fa"],
+  /** Pessoa da estação (spec 0142). */
+  model: PEOPLE_MODELS.map((model) => [model.key, model.label] as const),
+  shirt: ["#f4f4fa", "#1469ff", "#2fa36b", "#e0832f", "#c23b3b", "#8a4fd6", "#facc15", "#3a3f63", "#202124"],
 } as const;
 
 const keysOf = <Option extends readonly (readonly [string, string])[]>(options: Option) =>
@@ -28,6 +32,9 @@ export const avatarLookSchema = z.object({
   bottom: z.enum(keysOf(LOOK_OPTIONS.bottom)),
   cape: z.enum(keysOf(LOOK_OPTIONS.cape)),
   outfitColor: z.union([z.literal("original"), hexColor]),
+  /** Pessoa da estação (spec 0142). Ausentes nos visuais antigos: o modelo sai das cores e a camisa usa a cor do traje. */
+  model: z.enum(PERSON_MODEL_KEYS).optional(),
+  shirt: hexColor.optional(),
 });
 
 export type AvatarLook = z.infer<typeof avatarLookSchema>;

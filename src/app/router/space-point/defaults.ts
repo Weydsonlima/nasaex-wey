@@ -1,3 +1,4 @@
+import { WMS_POINT_RULES } from "@/features/orbita-station/lib/warehouse-points";
 export const DEFAULT_LEVELS = [
   {
     order: 1,
@@ -637,6 +638,7 @@ export const DEFAULT_RULES = [
     cooldownHours: 24,
     category: "system",
   },
+  ...WMS_POINT_RULES,
 ];
 
 export const CATEGORY_LABEL: Record<string, string> = {

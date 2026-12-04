@@ -1,13 +1,17 @@
 // Regra de onde um item de decoração pode ficar (spec 0118, RF-9 e D-7). Função pura: a prévia no navegador e as
 // procedures no servidor usam exatamente a mesma, para as duas nunca discordarem.
-import { findDecorItem, type DecorItem } from "./decor-catalog";
+import type { AvatarLook } from "../lib/avatar-look";
+import { findDecorItem, type DecorItem, type ItemRole } from "./decor-catalog";
+import { STATION_FROM_BACK, documentSpots, roomAlignedRect, stationCapacity, stationSpot } from "./production-layout";
 import { CHAT_QUEUE_SPOTS, chatQueueSpot, stationObstacles } from "./room-furniture";
 import {
   DOOR_WIDTH,
-  HALL_WIDTH,
-  ROOM_DEPTH,
-  roomAt,
+  doorWaypoints,
+  floorAt as layoutFloorAt,
+  fromBackZ,
+  localToWorld,
   spawnPoint,
+  type RoomLayout,
   type Obstacle,
   type RoomOpenCheck,
   type StationLayout,
@@ -34,6 +38,12 @@ export interface PlacedDecor {
   x: number;
   z: number;
   quarterTurns: number;
+  /** Função do móvel (spec 0131, seção 15) e o primeiro nome de quem está ligado a ela. */
+  role?: ItemRole | null;
+  roleUserId?: string | null;
+  roleUserName?: string | null;
+  /** Avatar de quem opera o equipamento ou trabalha no posto do galpão (spec 0134). */
+  roleUserLook?: AvatarLook | null;
 }
 
 export interface PlacementCandidate {
@@ -63,17 +73,67 @@ export function decorObstacle(placed: PlacedDecor): Obstacle | null {
 const overlaps = (first: Obstacle, second: Obstacle) =>
   Math.abs(first.x - second.x) < first.halfWidth + second.halfWidth && Math.abs(first.z - second.z) < first.halfDepth + second.halfDepth;
 
-/** Áreas onde nada pode ficar: portas, a faixa do meio do corredor, o círculo de chegada e a fila do chat. */
-function reservedAreas(layout: StationLayout): { area: Obstacle; problem: PlacementProblem }[] {
+// Volta de cada posto, com o carrinho e o caminho do trabalhador, em quadrado: vale para qualquer giro do posto.
+const POST_HALF_EXTENT: Record<"lift" | "bay" | "desk", number> = { lift: 3, bay: 2.8, desk: 1.6 };
+const AISLE_HALF_WIDTH = 1.6;
+const DOCUMENT_TABLE_HALF_EXTENT = 0.6;
+
+/**
+ * Produção (spec 0131, seção 14): ficam livres os postos e o corredor dos veículos da porta até eles; o resto do piso
+ * aceita decoração (o suporte de ferramentas da oficina, o palete do depósito). Vaga de espera coberta por um item
+ * deixa de ser usada pelo veículo (`production-floor.ts`). Sala salva no formato antigo, sem o papel das colunas, não
+ * diz quantos postos tem: continua toda reservada.
+ */
+function productionAreas(room: RoomLayout): Obstacle[] {
+  const config = room.config;
+  if (!config?.columnRoles) return [{ x: room.cx, z: room.cz, halfWidth: room.halfX, halfDepth: room.halfZ }];
+  const style = config.stationStyle ?? "lift";
+  const postHalf = POST_HALF_EXTENT[style];
+  const count = Math.min(Object.values(config.columnRoles).filter((role) => role === "station").length, stationCapacity(room, style));
+  const areas: Obstacle[] = [];
+  for (let index = 0; index < count; index++) areas.push(roomAlignedRect(room, stationSpot(room, style, index, count), postHalf, postHalf));
+  Object.values(config.stationOverrides ?? {}).forEach((override) => {
+    if (override.x !== undefined && override.z !== undefined) areas.push(roomAlignedRect(room, localToWorld(room, override.x, override.z), postHalf, postHalf));
+  });
+  if (style === "desk") {
+    documentSpots(room).forEach((spot) => areas.push(roomAlignedRect(room, spot, DOCUMENT_TABLE_HALF_EXTENT, DOCUMENT_TABLE_HALF_EXTENT)));
+    return areas;
+  }
+  const aisleStart = STATION_FROM_BACK[style] + postHalf;
+  if (aisleStart < room.depth) {
+    const middle = localToWorld(room, 0, fromBackZ(room, (aisleStart + room.depth) / 2));
+    areas.push(roomAlignedRect(room, middle, AISLE_HALF_WIDTH, (room.depth - aisleStart) / 2));
+  }
+  return areas;
+}
+
+/**
+ * Áreas onde nada pode ficar: portas, a faixa do meio do corredor, o círculo de chegada e a fila do chat. Com a mobília
+ * como itens (spec 0131, seção 15), a fila são as cadeiras e marcas de fila, que já são itens: a faixa da fila sai.
+ */
+function reservedAreas(layout: StationLayout, isFurnitureAsItems: boolean): { area: Obstacle; problem: PlacementProblem }[] {
   const areas: { area: Obstacle; problem: PlacementProblem }[] = [];
-  areas.push({ area: { x: 0, z: 0, halfWidth: layout.hallLength / 2 + 2, halfDepth: 1.5 }, problem: "BLOCKS_PASSAGE" });
+  if (layout.mode === "rows") areas.push({ area: { x: 0, z: 0, halfWidth: layout.hallLength / 2 + 2, halfDepth: 1.5 }, problem: "BLOCKS_PASSAGE" });
   layout.rooms.forEach((room) => {
-    // Da metade do corredor até 2,4 m para dentro da sala, na largura da porta e com folga.
-    const insideZ = room.doorWallZ - room.towardDoor * 2.4;
-    const minZ = Math.min(insideZ, 0);
-    const maxZ = Math.max(insideZ, 0);
-    areas.push({ area: { x: room.cx, z: (minZ + maxZ) / 2, halfWidth: DOOR_WIDTH / 2 + 0.5, halfDepth: (maxZ - minZ) / 2 }, problem: "BLOCKS_PASSAGE" });
-    if (room.kind === "chat") {
+    // De 2,4 m para dentro da sala até o ponto de fora da porta (o meio do corredor, nas fileiras), com folga.
+    const outsideDistance = Math.hypot(doorWaypoints(room).outside.x - room.doors[0].x, doorWaypoints(room).outside.z - room.doors[0].z);
+    room.doors.forEach((door, index) => {
+      const outside = index === 0 ? outsideDistance : 1.6;
+      const middle = (outside - 2.4) / 2;
+      const halfAcross = (outside + 2.4) / 2;
+      const halfAlong = door.width / 2 + 0.5;
+      areas.push({
+        area: {
+          x: door.x + door.outX * middle,
+          z: door.z + door.outZ * middle,
+          halfWidth: door.outX !== 0 ? halfAcross : halfAlong,
+          halfDepth: door.outX !== 0 ? halfAlong : halfAcross,
+        },
+        problem: "BLOCKS_PASSAGE",
+      });
+    });
+    if (room.kind === "production") areas.push(...productionAreas(room).map((area) => ({ area, problem: "BLOCKED_AREA" as const })));
+    if (room.kind === "chat" && !isFurnitureAsItems) {
       const first = chatQueueSpot(room, 0);
       const last = chatQueueSpot(room, CHAT_QUEUE_SPOTS - 1);
       areas.push({
@@ -89,24 +149,25 @@ function reservedAreas(layout: StationLayout): { area: Obstacle; problem: Placem
 
 /** O ponto está no piso? E, se estiver numa sala, ela está aberta para quem coloca? */
 function floorAt(layout: StationLayout, x: number, z: number, isRoomOpen: RoomOpenCheck): "ok" | "out" | "locked" {
-  if (Math.abs(x) <= layout.hallLength / 2 + 0.6 && Math.abs(z) <= HALL_WIDTH / 2 - 0.2) return "ok";
-  const room = roomAt(layout, x, z);
-  if (!room) return "out";
   // Por dentro das paredes (0,2 m de espessura).
-  if (Math.abs(x - room.cx) > room.width / 2 - 0.25 || Math.abs(z - room.cz) > ROOM_DEPTH / 2 - 0.25) return "out";
-  return isRoomOpen(room) ? "ok" : "locked";
+  const hit = layoutFloorAt(layout, x, z, 0.25);
+  if (hit === "ground") return "ok";
+  if (!hit) return "out";
+  return isRoomOpen(hit.room) ? "ok" : "locked";
 }
 
 export interface PlacementContext {
   layout: StationLayout;
   /** Móveis fixos (`stationObstacles`). Recebido de fora para não recalcular a cada movimento do cursor. */
   fixedObstacles: readonly Obstacle[];
+  /** A mobília das salas já é item (spec 0131, seção 15): sem móveis fixos nem a faixa da fila do chat. */
+  isFurnitureAsItems: boolean;
   placed: readonly PlacedDecor[];
   isRoomOpen: RoomOpenCheck;
 }
 
-export function createPlacementContext(layout: StationLayout, placed: readonly PlacedDecor[], isRoomOpen: RoomOpenCheck): PlacementContext {
-  return { layout, fixedObstacles: stationObstacles(layout.rooms), placed, isRoomOpen };
+export function createPlacementContext(layout: StationLayout, placed: readonly PlacedDecor[], isRoomOpen: RoomOpenCheck, isFurnitureAsItems: boolean): PlacementContext {
+  return { layout, fixedObstacles: isFurnitureAsItems ? [] : stationObstacles(layout.rooms), placed, isRoomOpen, isFurnitureAsItems };
 }
 
 export function validatePlacement(context: PlacementContext, candidate: PlacementCandidate): PlacementResult {
@@ -129,7 +190,7 @@ export function validatePlacement(context: PlacementContext, candidate: Placemen
   // Tapete fica no chão: pode ir para baixo de móvel, de outro item e até no corredor.
   if (item.isWalkable) return { ok: true };
 
-  for (const { area, problem } of reservedAreas(context.layout)) {
+  for (const { area, problem } of reservedAreas(context.layout, context.isFurnitureAsItems)) {
     if (overlaps(footprint, area)) return { ok: false, problem };
   }
   if (context.fixedObstacles.some((obstacle) => overlaps(footprint, obstacle))) return { ok: false, problem: "BLOCKED_AREA" };

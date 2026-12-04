@@ -10,11 +10,11 @@ export type CharacterRegion = "head" | "top" | "bottom" | "back" | "full";
 
 /** Enquadramento por parte do corpo, como no protótipo: o osso que centraliza, a distância e de onde a câmera olha. */
 const REGIONS: Record<CharacterRegion, { bone: string; lift: number; distance: number; direction: [number, number, number] }> = {
-  head: { bone: "head", lift: 0.3, distance: 1.75, direction: [0.35, 0.12, 1] },
-  top: { bone: "chest", lift: 0, distance: 2.1, direction: [0.35, 0.12, 1] },
-  bottom: { bone: "lowerlegl", lift: 0.12, distance: 2.1, direction: [0.35, 0.1, 1] },
-  back: { bone: "chest", lift: -0.2, distance: 3.1, direction: [0.12, 0.2, -1] },
-  full: { bone: "hips", lift: 0.05, distance: 3.3, direction: [0.35, 0.12, 1] },
+  head: { bone: "Head", lift: 0.1, distance: 1, direction: [0.35, 0.12, 1] },
+  top: { bone: "Chest", lift: 0, distance: 1.6, direction: [0.35, 0.12, 1] },
+  bottom: { bone: "LowerLeg.L", lift: 0.12, distance: 1.8, direction: [0.35, 0.1, 1] },
+  back: { bone: "Chest", lift: -0.2, distance: 2.6, direction: [0.12, 0.2, -1] },
+  full: { bone: "Hips", lift: 0.05, distance: 3, direction: [0.35, 0.12, 1] },
 };
 
 export class ThumbnailStage {

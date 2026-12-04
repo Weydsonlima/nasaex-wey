@@ -1,7 +1,7 @@
 // Decoração da estação no motor (spec 0118): desenha os itens colocados, dá a eles colisão e cuida da prévia que
 // segue o cursor no modo Decorar. A regra de onde pode ficar é a mesma do servidor (`layout/decor-placement.ts`).
 import * as THREE from "three";
-import { findDecorItem, type DecorItem } from "../layout/decor-catalog";
+import { findDecorItem, type DecorItem, type ItemRole } from "../layout/decor-catalog";
 import {
   createPlacementContext,
   decorHalfExtents,
@@ -43,6 +43,29 @@ interface Preview {
   problem: PlacementProblem | null;
 }
 
+/** Plaquinha com o primeiro nome do dono da mesa de trabalho (spec 0131, RF-60), acima da mesa. */
+export function deskNameTag(name: string): THREE.Sprite {
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 64;
+  const context = canvas.getContext("2d")!;
+  context.fillStyle = "rgba(20, 16, 48, 0.85)";
+  context.beginPath();
+  context.roundRect(4, 4, 248, 56, 18);
+  context.fill();
+  context.fillStyle = "#ffffff";
+  context.font = "bold 32px sans-serif";
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  context.fillText(name.slice(0, 14), 128, 34);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: texture, depthWrite: false }));
+  sprite.scale.set(1.2, 0.3, 1);
+  sprite.position.y = 2.1;
+  return sprite;
+}
+
 /** Posiciona o modelo: o centro da pegada fica em (x, z), descontando o pivô deslocado de alguns modelos. */
 function placeModel(model: THREE.Object3D, item: DecorItem, x: number, z: number, quarterTurns: number) {
   const angle = (quarterTurns * Math.PI) / 2;
@@ -59,8 +82,11 @@ export class DecorLayer {
   obstacles: Obstacle[] = [];
   /** Itens fora do piso depois de trocar o modelo de estação (RF-15): não são desenhados. */
   hiddenIds = new Set<string>();
+  /** Itens de salas trancadas para quem olha: não são desenhados, mas não estão "fora da estação". */
+  private lockedIds = new Set<string>();
   private placed: PlacedDecor[] = [];
   private readonly objects = new Map<string, THREE.Object3D>();
+  private animated: { mesh: THREE.Object3D; kind: "pulse" | "spin" }[] = [];
   private context: PlacementContext | null = null;
   private preview: Preview | null = null;
   private renderToken = 0;
@@ -77,8 +103,22 @@ export class DecorLayer {
   }
 
   setStation(layout: StationLayout, isRoomOpen: RoomOpenCheck) {
-    this.context = createPlacementContext(layout, this.placed, isRoomOpen);
+    // A estação chega já com a mobília convertida em itens (spec 0131, seção 15): sem móveis fixos.
+    this.context = createPlacementContext(layout, this.placed, isRoomOpen, true);
     this.rebuild();
+  }
+
+  /** Móveis com função, desenhados (fora da estação não valem). */
+  roleItems(): (PlacedDecor & { role: ItemRole })[] {
+    return this.placed.filter((placed): placed is PlacedDecor & { role: ItemRole } => !!placed.role && !this.hiddenIds.has(placed.id) && !this.lockedIds.has(placed.id));
+  }
+
+  /** Anel da plataforma de chegada pulsando e roda do cofre girando (antes animados pela sala). */
+  animate(delta: number, elapsed: number) {
+    this.animated.forEach(({ mesh, kind }) => {
+      if (kind === "pulse") mesh.scale.setScalar(1 + Math.sin(elapsed * 3) * 0.08);
+      else mesh.rotation.z += delta * 0.6;
+    });
   }
 
   /** Lista que veio do servidor. Os modelos que faltam são baixados antes de desenhar. */
@@ -196,20 +236,35 @@ export class DecorLayer {
   private rebuild() {
     const context = this.context;
     if (!context) return;
-    this.objects.forEach((object) => disposeObject(object, this.sharedMaterials));
+    this.objects.forEach((object) => {
+      object.traverse((child) => {
+        if (!(child instanceof THREE.Sprite)) return;
+        child.material.map?.dispose();
+        child.material.dispose();
+      });
+      disposeObject(object, this.sharedMaterials);
+    });
     this.objects.clear();
+    this.animated = [];
     this.hiddenIds = new Set();
+    this.lockedIds = new Set();
     const obstacles: Obstacle[] = [];
     this.placed.forEach((placed) => {
       const item = findDecorItem(placed.itemKey);
       const result = validatePlacement(context, { itemKey: placed.itemKey, x: placed.x, z: placed.z, quarterTurns: placed.quarterTurns, ignoreId: placed.id });
-      // Fora do piso ou numa sala trancada para quem olha: não desenha. Sobreposição com outro item não esconde.
-      if (!result.ok && result.problem !== "OVERLAPS_ITEM") {
-        this.hiddenIds.add(placed.id);
+      // Fora do piso ou numa sala trancada para quem olha: não desenha. Em cima de outro item ou de uma área reservada
+      // continua desenhado (os móveis convertidos das salas antigas encostam nas portas, spec 0131, RF-62).
+      if (!result.ok && (result.problem === "OUT_OF_BOUNDS" || result.problem === "ROOM_LOCKED")) {
+        (result.problem === "ROOM_LOCKED" ? this.lockedIds : this.hiddenIds).add(placed.id);
         return;
       }
       const model = (item && this.library.cloneDecor(item.key)) ?? this.unavailableBox(placed);
       if (item) placeModel(model, item, placed.x, placed.z, placed.quarterTurns);
+      model.traverse((child) => {
+        const kind = child.userData.animation;
+        if (kind === "pulse" || kind === "spin") this.animated.push({ mesh: child, kind });
+      });
+      if (placed.role === "work_desk" && placed.roleUserName) model.add(deskNameTag(placed.roleUserName));
       this.prepare(model);
       if (this.preview?.movingId !== placed.id) this.group.add(model);
       this.objects.set(placed.id, model);

@@ -27,13 +27,14 @@ export class FinishPipeline {
   tier: QualityTier = "medio";
   private readonly composer: EffectComposer;
   private readonly bloom: UnrealBloomPass;
+  private readonly scenePass: RenderPass;
   private samples: number[] = [];
   private settledAt = 0;
 
   constructor(
     private readonly renderer: THREE.WebGLRenderer,
     private readonly scene: THREE.Scene,
-    private readonly camera: THREE.Camera,
+    private camera: THREE.Camera,
     private readonly onTierChange: (tier: QualityTier) => void,
   ) {
     // Meio-float guarda cor acima de 1: é o que separa neon (brilha) de piso branco (não brilha).
@@ -41,10 +42,17 @@ export class FinishPipeline {
     const target = new THREE.WebGLRenderTarget(1, 1, { samples: 4, type: supportsHalfFloat ? THREE.HalfFloatType : THREE.UnsignedByteType });
     this.composer = new EffectComposer(renderer, target);
     this.bloom = new UnrealBloomPass(new THREE.Vector2(1, 1), 0.55, 0.4, 1.05);
-    this.composer.addPass(new RenderPass(scene, camera));
+    this.scenePass = new RenderPass(scene, camera);
+    this.composer.addPass(this.scenePass);
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
     this.setTier("medio");
+  }
+
+  /** Vista de cima ou visão do avatar (spec 0141): a mesma cena por outra câmera. */
+  setCamera(camera: THREE.Camera) {
+    this.camera = camera;
+    this.scenePass.camera = camera;
   }
 
   setTier(tier: QualityTier) {

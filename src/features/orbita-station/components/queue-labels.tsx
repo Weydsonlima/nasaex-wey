@@ -29,7 +29,7 @@ export function QueueLabels({ engine, leads, onPickLead }: { engine: StationEngi
         if (label.id === null) {
           return (
             <span
-              key="overflow"
+              key={label.key}
               className="absolute -translate-x-1/2 -translate-y-1/2 whitespace-nowrap rounded-full bg-black/70 px-2 py-0.5 text-xs font-semibold backdrop-blur"
               style={{ left: label.x, top: label.y }}
             >
@@ -42,7 +42,7 @@ export function QueueLabels({ engine, leads, onPickLead }: { engine: StationEngi
         const seconds = waitSecondsSince(lead.waitingSince, now);
         return (
           <button
-            key={label.id}
+            key={label.key}
             type="button"
             onClick={() => onPickLead(lead.id)}
             aria-label={`${lead.name}: ${formatWait(seconds)} aguardando`}

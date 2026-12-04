@@ -1,6 +1,7 @@
 // Prévia do estúdio do personagem: palco pequeno com o personagem girando no arraste. Usa um renderizador
 // próprio porque o reflexo de ambiente pertence a um contexto WebGL e não pode ser dividido entre dois.
 import * as THREE from "three";
+import { FLOOR_TOP } from "../layout/station-layout";
 import type { AvatarLook } from "../lib/avatar-look";
 import type { CharacterFactory, CharacterRig } from "./character";
 import { createEnvironmentTarget } from "./finish";
@@ -79,6 +80,8 @@ export class StudioPreview {
   setLook(look: AvatarLook) {
     if (this.rig) disposeObject(this.rig.root, NO_SHARED_MATERIALS);
     this.rig = this.characters.build(look);
+    // O personagem pisa no piso da estação (`FLOOR_TOP`); o chão do estúdio é o zero.
+    this.rig.root.position.y = -FLOOR_TOP;
     // Capacete e visor pedem outro reflexo: recebem o mapa direto (ver `bindEnvironment` no motor).
     this.rig.root.traverse((object) => {
       if (!(object instanceof THREE.Mesh)) return;

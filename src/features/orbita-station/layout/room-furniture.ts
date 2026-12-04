@@ -1,7 +1,9 @@
-// Onde ficam os móveis fixos de cada sala, sem Three.js: a colisão do personagem, o caminho do "Ir até" e a
-// validação dos itens de decoração no servidor (spec 0118, D-7) leem a mesma lista. `engine/furnish-room.ts` desenha
-// os móveis nestas mesmas posições — mudar um móvel de lugar é mudar aqui e lá.
-import { ROOM_DEPTH, doorWaypoints, type Obstacle, type RoomLayout } from "./station-layout";
+// Medidas dos móveis padrão de cada sala, sem Three.js. Desde a spec 0131 (seção 15) os móveis são itens: esta lista
+// só serve para montar os móveis padrão (`default-furniture.ts`) e para a regra de posição das estações ainda não
+// convertidas. `engine/room-pieces.ts` desenha cada peça com as mesmas medidas.
+import { doorWaypoints, fromBackZ, localDirection, localObstacle, localToWorld, type Obstacle, type RoomLayout } from "./station-layout";
+
+export { fromBackZ };
 
 /** Planta decorativa dos cantos do fundo: só entra onde não bate em móvel nem em cadeira. */
 export interface CornerPlant {
@@ -24,11 +26,6 @@ export function roomColumns(room: RoomLayout, spacing: number, margin = 1.6): nu
   return Array.from({ length: count }, (_, index) => -span / 2 + index * spacing);
 }
 
-/** z local a partir da parede do fundo (oposta à porta). */
-export function fromBackZ(room: RoomLayout, fromBack: number): number {
-  return (-room.towardDoor * ROOM_DEPTH) / 2 + room.towardDoor * fromBack;
-}
-
 /** Balcão do NasaChat: as medidas que o desenho e a colisão usam. */
 export function chatCounter(room: RoomLayout) {
   const halfWidth = room.width / 2;
@@ -38,6 +35,16 @@ export function chatCounter(room: RoomLayout) {
   const length = right - left;
   const attendantCount = Math.max(2, Math.round(length / 3));
   return { left, right, length, centerX: (left + right) / 2, fromBack: 2.4, depth: 1, attendantCount, slot: length / attendantCount };
+}
+
+/** Posto `index` do balcão (spec 0130): cadeira do atendente e guichê do cliente em frente, no mundo. */
+export function chatCounterPost(room: RoomLayout, index: number) {
+  const counter = chatCounter(room);
+  const x = counter.left + counter.slot * (index + 0.5);
+  return {
+    seat: localToWorld(room, x, fromBackZ(room, 1.15)),
+    window: localToWorld(room, x, fromBackZ(room, counter.fromBack + counter.depth / 2 + 0.85)),
+  };
 }
 
 /** Fileiras das cadeiras de espera do NasaChat (posições locais). */
@@ -58,8 +65,8 @@ export function roomFurniture(room: RoomLayout): RoomFurniture {
   const chairSpots: { x: number; z: number }[] = [];
   const halfWidth = room.width / 2;
   const back = (fromBack: number) => fromBackZ(room, fromBack);
-  const solid = (x: number, z: number, width: number, depth: number) =>
-    obstacles.push({ x: room.cx + x, z: room.cz + z, halfWidth: width / 2, halfDepth: depth / 2 });
+  const roomDepth = room.depth;
+  const solid = (x: number, z: number, width: number, depth: number) => obstacles.push(localObstacle(room, x, z, width, depth));
   const chair = (x: number, fromBack: number) => chairSpots.push({ x, z: back(fromBack) });
   const workstation = (x: number, fromBack: number) => {
     solid(x, back(fromBack), 2, 1);
@@ -79,11 +86,11 @@ export function roomFurniture(room: RoomLayout): RoomFurniture {
     case "finance": {
       const rows = room.kind === "workspace" ? [1.4, 5.2] : [1.6];
       rows.forEach((row) => roomColumns(room, 3).forEach((x) => workstation(x, row)));
-      if (room.kind === "finance") solid(halfWidth - 1.5, back(ROOM_DEPTH - 3.2), 2.2, 1.4);
+      if (room.kind === "finance") solid(halfWidth - 1.5, back(roomDepth - 3.2), 2.2, 1.4);
       if (room.kind === "admin" || room.kind === "finance") {
         roomColumns(room, 1.4, 1)
           .slice(0, 3)
-          .forEach((x) => solid(x, back(ROOM_DEPTH - 1.6), 1.2, 0.72));
+          .forEach((x) => solid(x, back(roomDepth - 1.6), 1.2, 0.72));
       }
       break;
     }
@@ -96,7 +103,7 @@ export function roomFurniture(room: RoomLayout): RoomFurniture {
       break;
     }
     case "agenda":
-      solid(0, back(ROOM_DEPTH - 4.2), 5.1, 1.05);
+      solid(0, back(roomDepth - 4.2), 5.1, 1.05);
       break;
     case "meeting": {
       const tableLength = Math.max(3, room.width - 5);
@@ -109,11 +116,11 @@ export function roomFurniture(room: RoomLayout): RoomFurniture {
       break;
     }
     case "restroom": {
-      solid(0, back((ROOM_DEPTH - 4) / 2), 0.25, ROOM_DEPTH - 4);
+      solid(0, back((roomDepth - 4) / 2), 0.25, roomDepth - 4);
       [-1, 1].forEach((half) => {
         const centerX = (half * room.width) / 4;
         solid(centerX, back(1.2), room.width / 2 - 1, 1.6);
-        solid(centerX, back(ROOM_DEPTH - 3), 1.4, 0.6);
+        solid(centerX, back(roomDepth - 3), 1.4, 0.6);
       });
       break;
     }
@@ -135,8 +142,9 @@ export function roomFurniture(room: RoomLayout): RoomFurniture {
   const plants: CornerPlant[] = [];
   [-1, 1].forEach((side) => {
     const x = side * (halfWidth - 0.9);
-    const z = back(ROOM_DEPTH - 0.9);
-    const isBlocked = obstacles.some((box) => Math.abs(room.cx + x - box.x) < box.halfWidth + 0.5 && Math.abs(room.cz + z - box.z) < box.halfDepth + 0.5);
+    const z = back(roomDepth - 0.9);
+    const world = localToWorld(room, x, z);
+    const isBlocked = obstacles.some((box) => Math.abs(world.x - box.x) < box.halfWidth + 0.5 && Math.abs(world.z - box.z) < box.halfDepth + 0.5);
     if (room.kind === "restroom" || isBlocked) return;
     if (chairSpots.some((spot) => Math.hypot(spot.x - x, spot.z - z) < 1.2)) return;
     plants.push({ x, z, model: side < 0 ? "cactus_medium_A" : "cactus_medium_B" });
@@ -158,5 +166,6 @@ export function chatQueueSpot(chat: RoomLayout, index: number): { x: number; z: 
   const inside = doorWaypoints(chat).inside;
   const column = index % 4;
   const row = Math.floor(index / 4);
-  return { x: chat.cx + (column - 1.5) * 1.3, z: inside.z - chat.towardDoor * (1.6 + row * 1.4) };
+  const step = localDirection(chat, (column - 1.5) * 1.3, -chat.towardDoor * (1.6 + row * 1.4));
+  return { x: inside.x + step.x, z: inside.z + step.z };
 }

@@ -21,6 +21,8 @@ model User {
   onboardingCompletedAt DateTime? @map("onboarding_completed_at")
   /// Visual do personagem na Órbita Station 3D (spec 0119, D-2). Validado com Zod em `src/features/orbita-station/lib/avatar-look.ts`.
   orbitaAvatar          Json?     @map("orbita_avatar")
+  /// Móveis da estação 3D com função ligada a esta pessoa (cadeira de atendente, mesa de trabalho), spec 0131 seção 15.
+  orbitaStationItemRoles OrbitaStationItem[] @relation("OrbitaStationItemRoleUser")
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @default(now()) @updatedAt
   sessions              Session[]
@@ -11761,8 +11763,14 @@ model OrbitaStation {
   templateKey    String   @default("completo") @map("template_key")
   /// Nomes dados às salas, pela chave da sala (`top-0`, `bottom-2`). Validado com Zod.
   roomNames      Json?    @map("room_names")
+  /// Fileiras montadas no editor de salas (spec 0131): `{ top: Room[], bottom: Room[] }`, validado com Zod.
+  /// Nulo = a estação ainda usa o modelo (`templateKey`).
+  rooms          Json?
   /// Controle de concorrência: quem grava com versão velha recebe CONFLICT.
   version        Int      @default(0)
+  /// A mobília das salas já virou itens (spec 0131, seção 15). Falso = ainda é desenhada pelo tipo da sala e será
+  /// convertida na próxima leitura.
+  furnitureAsItems Boolean @default(false) @map("furniture_as_items")
   createdAt      DateTime @default(now()) @map("created_at")
   updatedAt      DateTime @updatedAt @map("updated_at")
 
@@ -11786,6 +11794,10 @@ model OrbitaStationItem {
   z              Float
   /// Giro em quartos de volta, de 0 a 3.
   quarterTurns   Int      @default(0) @map("quarter_turns")
+  /// Função do móvel (spec 0131, seção 15): attendant_seat, waiting_seat, queue_spot ou work_desk. Nulo = sem função.
+  role           String?
+  /// Quem senta na cadeira de atendente ou é dono da mesa de trabalho. Nulo = qualquer atendente / ninguém.
+  roleUserId     String?  @map("role_user_id")
   createdById    String   @map("created_by_id")
   updatedById    String   @map("updated_by_id")
   /// Controle de concorrência: mover ou excluir com versão velha responde CONFLICT.
@@ -11795,8 +11807,10 @@ model OrbitaStationItem {
 
   organization Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   station      OrbitaStation @relation(fields: [stationId], references: [id], onDelete: Cascade)
+  roleUser     User?         @relation("OrbitaStationItemRoleUser", fields: [roleUserId], references: [id], onDelete: SetNull)
 
   @@unique([organizationId, requestKey])
   @@index([stationId])
+  @@index([stationId, role])
   @@map("orbita_station_items")
 }

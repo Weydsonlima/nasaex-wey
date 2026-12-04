@@ -71,7 +71,7 @@ export function disposeObject(root: THREE.Object3D, sharedMaterials: ReadonlySet
     const materials: THREE.Material[] = Array.isArray(object.material) ? object.material : [object.material];
     materials.forEach((material) => {
       if (sharedMaterials.has(material) || material.userData.shared) return;
-      if (material.userData.ownsMap && material instanceof THREE.MeshStandardMaterial) material.map?.dispose();
+      if (material.userData.ownsMap && (material instanceof THREE.MeshStandardMaterial || material instanceof THREE.MeshBasicMaterial)) material.map?.dispose();
       material.dispose();
     });
   });

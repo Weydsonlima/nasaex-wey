@@ -1,10 +1,11 @@
 import { requiredAuthMiddleware } from "@/app/middlewares/auth";
 import { base } from "@/app/middlewares/base";
-import { waitingLeadWhere } from "@/features/alerts/lib/waiting-lead";
 import { getUserPermissionsForApps } from "@/features/permissions/server/app-permission";
 import prisma from "@/lib/prisma";
+import { parseStationSettings } from "@/features/orbita-station/lib/station-settings";
+import { EMPTY_CHAT_BLOCK, loadChatBlock } from "./chat-counter";
+import { loadProductionBlocks } from "./production-room";
 
-const WAITING_LEADS_SHOWN = 8;
 const LIST_LIMIT = 5;
 // Sem fuso por empresa no schema: "hoje" é o dia em São Paulo, UTC-3 fixo desde 2019 (CB-8).
 const BUSINESS_UTC_OFFSET = "-03:00";
@@ -16,12 +17,6 @@ function businessDayBounds(now: Date) {
   return { start, end: new Date(start.getTime() + 86_400_000) };
 }
 
-/** "Maria Silva" vira "Maria S.". Nome que é só telefone vira "Cliente": o número não sai do servidor (RNF-4, CB-6). */
-function shortLeadName(name: string): string {
-  const words = name.trim().split(/\s+/).filter((word) => /\p{L}/u.test(word));
-  if (words.length === 0) return "Cliente";
-  return words.length > 1 ? `${words[0]} ${words[words.length - 1][0].toUpperCase()}.` : words[0];
-}
 
 /**
  * Indicadores das salas da estação (spec 0121). Cada bloco só é calculado com **Ver** no app do módulo e com o mesmo
@@ -50,37 +45,31 @@ export const getRoomIndicators = base
       : [];
     const hasTrackings = trackingIds.length > 0;
 
+    // Fileiras do editor de salas (spec 0131): quais salas de chat têm número e quais salas de Produção têm workspace.
+    const station = await prisma.orbitaStation.findUnique({ where: { organizationId }, select: { templateKey: true, roomNames: true, rooms: true, version: true } });
+    const stationRooms = station ? parseStationSettings(station).rooms : null;
+    const linkedRooms = stationRooms ? [...stationRooms.top, ...stationRooms.bottom] : [];
+
     const chat = async () => {
       if (!canView("chat")) return null;
-      if (!hasTrackings) return { waitingCount: 0, oldestWaitingSince: null, leads: [], hasTrackings };
-      const where = { ...waitingLeadWhere(now.getTime()), trackingId: { in: trackingIds } };
-      const [waitingCount, leads] = await Promise.all([
-        prisma.lead.count({ where }),
-        prisma.lead.findMany({
-          where,
-          orderBy: { lastInboundAt: "asc" },
-          take: WAITING_LEADS_SHOWN,
-          select: { id: true, name: true, lastInboundAt: true, conversation: { select: { id: true, channel: true } } },
-        }),
-      ]);
-      return {
-        waitingCount,
-        oldestWaitingSince: leads[0]?.lastInboundAt?.toISOString() ?? null,
-        leads: leads.flatMap((lead) =>
-          lead.conversation && lead.lastInboundAt
-            ? [
-                {
-                  id: lead.id,
-                  name: shortLeadName(lead.name),
-                  channel: lead.conversation.channel,
-                  waitingSince: lead.lastInboundAt.toISOString(),
-                  conversationId: lead.conversation.id,
-                },
-              ]
-            : [],
-        ),
-        hasTrackings,
-      };
+      if (!hasTrackings) return { ...EMPTY_CHAT_BLOCK, hasTrackings };
+      return { ...(await loadChatBlock(organizationId, trackingIds, now)), hasTrackings };
+    };
+
+    // Uma sala de chat por número mostra só o funil dele, e só para quem participa do funil (RF-6, RF-7).
+    const chatRooms = async () => {
+      if (!canView("chat")) return {};
+      const linkedTrackingIds = [...new Set(linkedRooms.flatMap((room) => (room.kind === "chat" && room.trackingId && trackingIds.includes(room.trackingId) ? [room.trackingId] : [])))];
+      const blocks = await Promise.all(linkedTrackingIds.map((trackingId) => loadChatBlock(organizationId, [trackingId], now)));
+      return Object.fromEntries(linkedTrackingIds.map((trackingId, index) => [trackingId, blocks[index]]));
+    };
+
+    // Salas de Produção: só os workspaces em que a pessoa é membro, como no próprio workspace (RF-17).
+    const production = async () => {
+      if (!canView("workspace")) return {};
+      const productionRooms = linkedRooms.filter((room) => room.kind === "production" && room.workspaceId);
+      if (!productionRooms.length) return {};
+      return loadProductionBlocks(organizationId, userId, productionRooms);
     };
 
     const arrivals = async () => {
@@ -166,8 +155,10 @@ export const getRoomIndicators = base
       return { openProposals, draftProposals, contractsToSign };
     };
 
-    const [chatBlock, arrivalsBlock, tasksBlock, financeBlock, agendaBlock, salesBlock] = await Promise.all([
+    const [chatBlock, chatRoomBlocks, productionBlocks, arrivalsBlock, tasksBlock, financeBlock, agendaBlock, salesBlock] = await Promise.all([
       chat(),
+      chatRooms(),
+      production(),
       arrivals(),
       tasks(),
       finance(),
@@ -177,6 +168,8 @@ export const getRoomIndicators = base
     return {
       generatedAt: now.toISOString(),
       chat: chatBlock,
+      chatRooms: chatRoomBlocks,
+      production: productionBlocks,
       arrivals: arrivalsBlock,
       tasks: tasksBlock,
       finance: financeBlock,

@@ -18,12 +18,13 @@ const CATEGORY_COLOR: Record<string, string> = {
   form:      "bg-success/15 text-success border-success/30",
   system:    "bg-info/15 text-info border-info/30",
   tools:     "bg-warning/15 text-warning border-warning/30",
+  wms:       "bg-success/15 text-success border-success/30",
   custom:    "bg-pink-500/15 text-pink-300 border-pink-500/30",
 };
 
 const CATEGORY_LABEL: Record<string, string> = {
   leads: "Leads", agenda: "Agenda", workspace: "Workspace",
-  form: "Formulários", system: "Engajamento", tools: "Ferramentas", custom: "Personalizada",
+  form: "Formulários", system: "Engajamento", tools: "Ferramentas", wms: "Galpão", custom: "Personalizada",
 };
 
 const PRIZE_MEDALS = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"];

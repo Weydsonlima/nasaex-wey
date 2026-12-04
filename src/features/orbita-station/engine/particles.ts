@@ -1,4 +1,5 @@
-// Partículas do protótipo: poeira nos pés de quem anda e "Zzz" sobre quem está com a estação em outra aba.
+// Partículas do protótipo: poeira nos pés de quem anda, "Zzz" sobre quem está com a estação em outra aba e o brilho
+// dourado sobre quem ganhou pontos (spec 0143, RF-5).
 // Texturas desenhadas uma vez e compartilhadas; cada partícula tem o próprio material (opacidade), liberado ao sumir.
 import * as THREE from "three";
 import { FLOOR_TOP } from "../layout/station-layout";
@@ -10,7 +11,7 @@ interface Particle {
   sprite: THREE.Sprite;
   age: number;
   life: number;
-  kind: "puff" | "zzz";
+  kind: "puff" | "zzz" | "spark";
   drift: number;
 }
 
@@ -43,6 +44,15 @@ export class ParticleEffects {
     context.fillText("Z", 32, 34);
   });
 
+  private readonly sparkTexture = drawTexture((context) => {
+    const radial = context.createRadialGradient(32, 32, 0, 32, 32, 30);
+    radial.addColorStop(0, "rgba(255,248,214,1)");
+    radial.addColorStop(0.35, "rgba(255,210,63,0.9)");
+    radial.addColorStop(1, "rgba(255,170,0,0)");
+    context.fillStyle = radial;
+    context.fillRect(0, 0, 64, 64);
+  });
+
   constructor(
     private readonly scene: THREE.Scene,
     private readonly reduceMotion: boolean,
@@ -64,6 +74,21 @@ export class ParticleEffects {
     this.add({ sprite, age: 0, life: 2, kind: "zzz", drift: Math.random() * 6 });
   }
 
+  /** Estrelinhas douradas subindo em volta da cabeça. Com movimento reduzido, uma só e parada. */
+  sparkle(x: number, z: number) {
+    const count = this.reduceMotion ? 1 : 10;
+    for (let index = 0; index < count && this.particles.length < MAX_PARTICLES; index++) {
+      const sprite = new THREE.Sprite(
+        new THREE.SpriteMaterial({ map: this.sparkTexture, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }),
+      );
+      const angle = (index / count) * Math.PI * 2;
+      const radius = this.reduceMotion ? 0 : 0.35 + Math.random() * 0.25;
+      sprite.position.set(x + Math.cos(angle) * radius, FLOOR_TOP + 1.9 + Math.random() * 0.3, z + Math.sin(angle) * radius);
+      sprite.scale.setScalar(this.reduceMotion ? 0.6 : 0.22 + Math.random() * 0.18);
+      this.add({ sprite, age: 0, life: 1.4 + Math.random() * 0.4, kind: "spark", drift: angle });
+    }
+  }
+
   update(delta: number) {
     for (let index = this.particles.length - 1; index >= 0; index--) {
       const particle = this.particles[index];
@@ -74,6 +99,13 @@ export class ParticleEffects {
         particle.sprite.position.y += delta * 0.6;
         particle.sprite.position.x += Math.sin(particle.age * 3 + particle.drift) * delta * 0.3;
         material.opacity = 1 - progress;
+      } else if (particle.kind === "spark") {
+        if (!this.reduceMotion) {
+          particle.sprite.position.y += delta * 0.9;
+          particle.sprite.position.x += Math.cos(particle.drift + particle.age * 4) * delta * 0.25;
+          particle.sprite.position.z += Math.sin(particle.drift + particle.age * 4) * delta * 0.25;
+        }
+        material.opacity = progress < 0.2 ? progress / 0.2 : 1 - (progress - 0.2) / 0.8;
       } else {
         particle.sprite.scale.setScalar(0.4 + progress * 0.7);
         material.opacity = 0.7 * (1 - progress);
@@ -90,6 +122,7 @@ export class ParticleEffects {
     this.particles.length = 0;
     this.puffTexture.dispose();
     this.zzzTexture.dispose();
+    this.sparkTexture.dispose();
   }
 
   private add(particle: Particle) {

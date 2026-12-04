@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { PlayerState, StationEngine } from "../engine/station-engine";
 import { avatarLookSchema, type AvatarLook } from "../lib/avatar-look";
 import { EMOTE_KEYS, type EmoteKey } from "../lib/emotes";
-import { roomNamesSchema, templateKeySchema, type StationSettings } from "../lib/station-settings";
+import { roomNamesSchema, stationRoomsSchema, templateKeySchema, type StationSettings } from "../lib/station-settings";
 
 const TOPIC = "orbita";
 // Até 10 posições por segundo, e só enquanto anda (RNF-3).
@@ -45,7 +45,9 @@ const messageSchema = z.discriminatedUnion("t", [
   z.object({ t: z.literal("ask") }),
   z.object({ t: z.literal("emote"), e: z.enum(EMOTE_KEYS) }).strict(),
   z.object({ t: z.literal("items") }).strict(),
-  z.object({ t: z.literal("station"), templateKey: templateKeySchema, roomNames: roomNamesSchema, version: z.number().int().nonnegative() }),
+  // Ganhou pontos (spec 0143, RF-5): só o aviso, sem valor nem tarefa.
+  z.object({ t: z.literal("spark") }).strict(),
+  z.object({ t: z.literal("station"), templateKey: templateKeySchema, roomNames: roomNamesSchema, rooms: stationRoomsSchema.nullable().default(null), version: z.number().int().nonnegative() }),
 ]);
 type PresenceMessage = z.infer<typeof messageSchema>;
 
@@ -136,12 +138,16 @@ export class StationPresence {
     return true;
   }
 
+  publishSparkle() {
+    this.publish({ t: "spark" }, true);
+  }
+
   publishItemsChanged() {
     this.publish({ t: "items" }, true);
   }
 
   publishStation(station: StationSettings) {
-    this.publish({ t: "station", templateKey: station.templateKey, roomNames: station.roomNames, version: station.version }, true);
+    this.publish({ t: "station", templateKey: station.templateKey, roomNames: station.roomNames, rooms: station.rooms, version: station.version }, true);
   }
 
   stop() {
@@ -244,7 +250,7 @@ export class StationPresence {
     const id = participant.identity;
     const name = participant.name || "Colega";
     if (message.t === "station") {
-      this.options.onStationChanged({ templateKey: message.templateKey, roomNames: message.roomNames, version: message.version });
+      this.options.onStationChanged({ templateKey: message.templateKey, roomNames: message.roomNames, rooms: message.rooms, version: message.version });
       return;
     }
     if (message.t === "look") {
@@ -257,6 +263,10 @@ export class StationPresence {
     }
     if (message.t === "items") {
       this.options.onItemsChanged();
+      return;
+    }
+    if (message.t === "spark") {
+      engine.remoteSparkle(id);
       return;
     }
     if (message.t === "emote") {

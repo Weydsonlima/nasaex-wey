@@ -1,40 +1,55 @@
 // Motor da Órbita Station: Three.js puro, sem React. A interface conversa com ele pelos métodos públicos e
 // pelos eventos de `onEvent` (spec 0117, D-2). Tudo que ele cria é liberado em `dispose` (RNF-4).
 import * as THREE from "three";
-import { leadLook, type AvatarLook } from "../lib/avatar-look";
+import type { AvatarLook } from "../lib/avatar-look";
+import type { StationRooms, VehicleOverride } from "../lib/station-settings";
 import { emoteClip, type EmoteKey } from "../lib/emotes";
 import {
   DOOR_WIDTH,
   FLOOR_TOP,
   PLAYER_RADIUS,
-  ROOM_DEPTH,
   doorWaypoints,
   hitsObstacle,
   isWalkable,
+  localToWorld,
   lockedDoorNear,
-  ROOM_OFFSET_Z,
   moveWithCollision,
   planRouteToRoom,
   resolveLayout,
   roomAt,
   spawnPoint,
+  gateInside,
+  nearestGate,
   type Obstacle,
+  type Point2,
   type RoomLayout,
   type StationLayout,
 } from "../layout/station-layout";
-import { findPath, stopShortOf } from "../layout/path-finding";
-import { CHAT_QUEUE_SPOTS, chatQueueSpot } from "../layout/room-furniture";
+import { findPath, findVehiclePath, stopShortOf } from "../layout/path-finding";
 import { ROOM_KINDS } from "../layout/room-kinds";
 import type { PlacedDecor } from "../layout/decor-placement";
 import { buildStation, type BuiltStation } from "./build-structure";
 import { DecorLayer, type DecorPlacementState } from "./decor-layer";
+import { ChatRoomScene, type ChatRoomInput, type QueueLabel, type ServingLabel } from "./chat-room-scene";
+import type { AttendantSeat, ChatSpots, CounterLabel, QueuePlace } from "./chat-counter-layer";
+import { ProductionFloor, type CarLabel, type LiftLabel, type ProductionRoomInput } from "./production-floor";
+import { footprintObstacles, measureFootprint, obstaclesOverlap, type Footprint } from "./footprint";
+import { VehicleLibrary } from "./vehicle-library";
+import { DockTrucksLayer } from "./dock-trucks";
+import { AreaEditorLayer, type AreaDrag, type AreaEditorState } from "./area-editor";
+import { TaskOperatorsLayer } from "./task-operators";
 import { CharacterFactory, type CharacterRig } from "./character";
 import { FinishPipeline, createEnvironmentTarget, type QualityTier } from "./finish";
 import { DEFAULT_ENV_INTENSITY, createStationMaterials, glowMaterial, type StationMaterials } from "./materials";
 import { ModelLibrary } from "./model-library";
 import { ParticleEffects } from "./particles";
+import { NerpWarehouseLayer, type NerpWarehouseView } from "./nerp-warehouse";
+import { WarehouseCrew } from "./warehouse-crew";
 import { PortalEffects } from "./portal";
+import type { GalpaoV1 } from "../domain/galpao-v1";
 import { addBox, disposeObject } from "./primitives";
+import { FirstPersonView } from "./first-person";
+import { MeasureTool } from "./measure-tool";
 import { StudioPreview } from "./studio-preview";
 import { ThumbnailStage, type CharacterRegion } from "./thumbnail-stage";
 import { findDecorItem } from "../layout/decor-catalog";
@@ -46,8 +61,13 @@ export type StationInteraction =
   | { kind: "lockedDoor"; room: RoomLayout }
   | { kind: "room"; room: RoomLayout };
 
+/** Veículo ou posto da Produção, como o painel e o destaque o identificam. */
+export type ProductionTarget = { type: "car"; cardId: string } | { type: "post"; roomKey: string; columnId: string };
+
 export type StationEngineEvent =
   | { type: "ready" }
+  /** Régua: `pending` = primeiro ponto marcado; `distance` = medida fechada, em metros. */
+  | { type: "measure"; pending: boolean; distance: number | null }
   | { type: "roomChange"; room: RoomLayout | null }
   | { type: "interactionChange"; interaction: StationInteraction | null }
   | { type: "lockedDoor"; room: RoomLayout }
@@ -59,7 +79,30 @@ export type StationEngineEvent =
   | { type: "decorPick"; id: string }
   /** Itens que não couberam no modelo de estação atual (RF-15). */
   | { type: "decorHidden"; ids: string[] }
+  /** Clique num veículo ou num posto da Produção: a interface abre o painel dele (spec 0131, RF-42 e RF-43). */
+  | { type: "carPick"; cardId: string }
+  /** Modo mover (seção 13): a cópia transparente foi solta num ponto; a interface decide o que gravar. */
+  | {
+      type: "moveDrop";
+      target: ProductionTarget;
+      x: number;
+      z: number;
+      roomKey: string | null;
+      room: RoomLayout | null;
+      stationColumnId: string | null;
+      currentRoomKey: string | null;
+      isOnStation: boolean;
+    }
+  /** `isDrag`: segurando e arrastando o veículo (solta ao largar o botão); senão, o clique solta. */
+  | { type: "moveStart"; target: ProductionTarget; isDrag: boolean }
+  | { type: "moveEnd" }
+  /** Soltou em cima de um móvel, de outro veículo ou de um posto: não muda nada. */
+  | { type: "moveBlocked" }
+  | { type: "postPick"; roomKey: string; columnId: string }
   | { type: "qualityChange"; tier: QualityTier }
+  /** Clique num endereço do galpão da sala NERP (spec 0134). */
+  | { type: "nerpCellPick"; shelfId: string }
+  | { type: "dockTruckPick"; loadId: string }
   | { type: "error"; message: string };
 
 export interface StationEngineOptions {
@@ -68,6 +111,10 @@ export interface StationEngineOptions {
   look: AvatarLook;
   /** Apps da matriz que a pessoa pode ver, vindos do servidor: decidem as portas trancadas (spec 0120, RF-2). */
   appAccess: Readonly<Record<string, boolean>>;
+  /** Fileiras do editor de salas (spec 0131); `null` = estação de modelo. */
+  rooms: StationRooms | null;
+  /** Funis e workspaces da pessoa: trancam as salas de chat por número e as de Produção (spec 0131, RF-6 e RF-17). */
+  roomAccess: { trackingIds: readonly string[]; workspaceIds: readonly string[] };
   onEvent: (event: StationEngineEvent) => void;
 }
 
@@ -100,19 +147,9 @@ export interface RemoteLabel {
   y: number;
 }
 
-/** Lead esperando resposta no chat (spec 0121, RF-10): só o que o motor precisa para desenhar a fila. */
-export interface QueueLeadInput {
-  id: string;
-  name: string;
-}
-
-/** Ponto da tela por cima de um lead da fila, ou da etiqueta "+N aguardando" (`id` = null). */
-export interface QueueLabel {
-  id: string | null;
-  overflow: number;
-  x: number;
-  y: number;
-}
+export type { CounterAttendantInput, CounterLabel } from "./chat-counter-layer";
+export type { ChatRoomInput, QueueLabel, QueueLeadInput, ServingLabel, ServingLeadInput } from "./chat-room-scene";
+export type { CarLabel, LiftLabel, ProductionRoomInput } from "./production-floor";
 
 /** Posição do próprio personagem, para a presença enviar aos colegas. */
 export interface PlayerState {
@@ -128,28 +165,66 @@ export class WebGLUnavailableError extends Error {
   }
 }
 
+/** Meio lado do quadrado de uma pessoa: com o raio do personagem, ninguém entra em ninguém. */
+const PERSON_HALF_SIZE = 0.22;
+const NO_OBSTACLES: readonly Obstacle[] = [];
+
+/** Galpão da sala NERP: o que veio do WMS, o que está aceso e o link do galpão no NERP (para o QR das etiquetas). */
+interface NerpWarehouseInput {
+  roomKey: string;
+  snapshot: GalpaoV1;
+  view: NerpWarehouseView;
+  qrBaseUrl: string | null;
+  /** Avatar de quem está com tarefa em andamento (mesmo id de usuário no WMS e no Órbita). */
+  operatorLooks: Readonly<Record<string, AvatarLook | null>>;
+}
+/** Perto da partida ou da chegada do veículo, nada bloqueia: é o posto dele ou a vaga em que ele encosta. */
+const VEHICLE_END_CLEARANCE = 1.2;
 const CAMERA_OFFSET = new THREE.Vector3(12, 60, 44);
+const CAMERA_DISTANCE = CAMERA_OFFSET.length();
+const DEFAULT_CAMERA_YAW = Math.atan2(CAMERA_OFFSET.x, CAMERA_OFFSET.z);
+const DEFAULT_CAMERA_PITCH = Math.asin(CAMERA_OFFSET.y / CAMERA_DISTANCE);
+/** Mais baixo que isso a câmera entra nas paredes; mais alto vira planta vista de cima. */
+const MIN_CAMERA_PITCH = THREE.MathUtils.degToRad(25);
+const MAX_CAMERA_PITCH = THREE.MathUtils.degToRad(85);
+/** Quanto a vista gira por pixel arrastado no modo "Girar em 3D". */
+const ORBIT_RADIANS_PER_PX = 0.008;
+/** Abaixo disso o gesto ainda é clique, não arraste. */
+const DRAG_THRESHOLD_PX = 6;
 const WALK_SPEED = 7.5;
+/** `avatar`: primeira pessoa (spec 0141); `third`: terceira pessoa, câmera atrás do personagem. */
+export type StationViewMode = "top" | "avatar" | "third";
+/** Giro do avatar com ←/→ na visão do avatar, em radianos por segundo. */
+const AVATAR_TURN_SPEED = 2.4;
+/** Na visão do avatar, só os nomes de perto: os de longe estariam em outra sala, aparecendo através da parede. */
+const AVATAR_LABEL_RANGE_M = 14;
+const OFF_SCREEN = { x: -10_000, y: -10_000 };
 const MOVE_KEYS: Record<string, [number, number]> = {
   w: [0, 1], arrowup: [0, 1],
   s: [0, -1], arrowdown: [0, -1],
   d: [1, 0], arrowright: [1, 0],
   a: [-1, 0], arrowleft: [-1, 0],
 };
+/** Quanto o zoom muda por pixel de rolagem: a pinça manda deltas bem menores que a roda. */
+const WHEEL_ZOOM_PER_PX = 0.0015;
+const PINCH_ZOOM_PER_PX = 0.012;
 const MIN_ZOOM = 0.6;
-const MAX_ZOOM = 2.2;
+/** Perto o bastante para ler a carga de um palete no galpão da sala NERP. */
+const MAX_ZOOM = 6;
 const TALK_DISTANCE = 2.3;
 const BUMP_NOTICE_MS = 2_200;
 const LOCK_COLOR = 0xff4f6d;
-const QUEUE_SPOTS = CHAT_QUEUE_SPOTS;
 /** Uma nuvem de poeira a cada tanto de caminhada; um "Z" a cada tanto de ausência. */
 const DUST_EVERY_SECONDS = 0.16;
 const ZZZ_EVERY_SECONDS = 1.1;
-const QUEUE_WALK_SPEED = 3.4;
+
+const EMPTY_CHAT_INPUT: ChatRoomInput = { waiting: [], overflow: 0, serving: [], attendants: [] };
 
 const wrapAngle = (angle: number) => Math.atan2(Math.sin(angle), Math.cos(angle));
 const isTypingTarget = (target: EventTarget | null) =>
-  target instanceof HTMLElement && (target.isContentEditable || target.closest("input, select, textarea") !== null);
+  target instanceof HTMLElement &&
+  // Painéis e listas abertas (editor de salas, seleção) usam o teclado: as teclas não andam com o personagem.
+  (target.isContentEditable || target.closest("input, select, textarea, [role=dialog], [role=listbox], [role=menu]") !== null);
 
 function drawSky(canvas: HTMLCanvasElement, width: number, height: number) {
   canvas.width = width;
@@ -201,16 +276,6 @@ interface RemoteAvatar {
   zzzTimer: number;
 }
 
-/** Lead da fila: entra pelo portal, anda até o lugar dele e, quando é atendido, sai pelo portal. */
-interface QueueLead {
-  name: string;
-  rig: CharacterRig;
-  position: THREE.Vector3;
-  route: THREE.Vector3[];
-  state: "arriving" | "waiting" | "leaving";
-  isHidden: boolean;
-}
-
 interface Player {
   rig: CharacterRig;
   position: THREE.Vector3;
@@ -225,6 +290,9 @@ export class StationEngine {
   private readonly renderer: THREE.WebGLRenderer;
   private readonly scene = new THREE.Scene();
   private readonly camera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.1, 500);
+  /** Visão do avatar (spec 0141): a câmera nos olhos. O mapa usa sempre a vista de cima. */
+  private readonly firstPerson = new FirstPersonView();
+  private viewMode: StationViewMode = "top";
   private readonly finish: FinishPipeline;
   private readonly environmentTarget: THREE.WebGLRenderTarget;
   private readonly environment: THREE.Texture;
@@ -237,6 +305,14 @@ export class StationEngine {
   private readonly resizeObserver: ResizeObserver;
   private readonly keys = new Set<string>();
   private readonly joystick = new THREE.Vector2();
+  /** Onde a câmera fica em relação ao foco; muda quando a pessoa gira a vista em 3D. */
+  private readonly cameraOffset = CAMERA_OFFSET.clone();
+  private cameraYaw = DEFAULT_CAMERA_YAW;
+  private cameraPitch = DEFAULT_CAMERA_PITCH;
+  /** Ligado pelo botão "Girar em 3D": arrastar gira a câmera em vez de deslizar a vista. */
+  private isOrbitMode = false;
+  private isMeasureMode = false;
+  private readonly measureTool = new MeasureTool();
   private readonly screenUp = new THREE.Vector3(-CAMERA_OFFSET.x, 0, -CAMERA_OFFSET.z).normalize();
   private readonly screenRight = new THREE.Vector3(-this.screenUp.z, 0, this.screenUp.x);
   private readonly cameraFocus = new THREE.Vector3();
@@ -268,6 +344,44 @@ export class StationEngine {
   private lastBumpAt = 0;
   private interactionKey: string | null = null;
   private readonly decor: DecorLayer;
+  /** Uma cena por sala de NasaChat (spec 0131, RF-7), pela chave da sala; a entrada fica guardada para remontar a estação. */
+  private readonly chatScenes = new Map<string, ChatRoomScene>();
+  private chatInputs: ReadonlyMap<string, ChatRoomInput> = new Map();
+  /** A primeira leitura de cada coisa aparece direto no lugar, sem desfile pela entrada (RF-40, RF-41). */
+  private hasChatInputs = false;
+  private selection: ProductionTarget | null = null;
+  /** Modo mover: o objeto que está sendo levado e a cópia transparente que segue o mouse. */
+  /** `isDrag`: veio de segurar e arrastar o veículo; soltar o botão solta a cópia (sem clique a mais). */
+  private moving: { target: ProductionTarget; ghost: THREE.Object3D; materials: THREE.Material[]; isDrag: boolean; footprint: Footprint | null } | null = null;
+  /** Veículo sob o botão apertado: arrastar além do limite começa a movê-lo, em vez de mexer a câmera. */
+  private pressedCar: ProductionTarget | null = null;
+  /** Editor da planta do galpão (spec 0138): o rascunho é da interface, aqui só o desenho e o arraste. */
+  private areaEditor: { layer: AreaEditorLayer; state: AreaEditorState } | null = null;
+  private areaDrag: AreaDrag | null = null;
+  private selectionRadius = 2;
+  private readonly selectionRing = (() => {
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(1, 0.06, 10, 64), new THREE.MeshBasicMaterial({ color: 0x3de0f0, transparent: true, depthWrite: false }));
+    ring.rotation.x = Math.PI / 2;
+    ring.visible = false;
+    return ring;
+  })();
+  /** Tipo e cor escolhidos no painel do veículo, por cartão (D-8). */
+  private vehicleOverrides: Readonly<Record<string, VehicleOverride>> = {};
+  private hasProductionInputs = false;
+  /** Uma cena por sala de Produção (spec 0131, seção 11), pela chave da sala. */
+  /** Todas as salas de Produção juntas: o veículo anda de uma sala para outra (spec 0131). Criado só se houver uma. */
+  private productionFloor: ProductionFloor | null = null;
+  private nerpWarehouse: NerpWarehouseLayer | null = null;
+  private dockTrucks: DockTrucksLayer | null = null;
+  /** Operadores dos equipamentos e estoquistas dos postos de separação (spec 0134). */
+  private readonly warehouseCrew: WarehouseCrew;
+  private readonly taskOperators: TaskOperatorsLayer;
+  private nerpWarehouseInput: NerpWarehouseInput | null = null;
+  private productionInputs: ReadonlyMap<string, ProductionRoomInput> = new Map();
+  /** Car Kit: criado só quando a estação tem sala de Produção, e baixado uma vez. */
+  private vehicleLibrary: VehicleLibrary | null = null;
+  /** Quem não senta no balcão porque está andando na estação: eu e os colegas ao vivo (RF-8). */
+  private selfUserId = "";
   private decorItems: readonly PlacedDecor[] = [];
   private isDecorMode = false;
   /** Toque: a prévia segue o centro da tela, e a pessoa solta pelo botão (RF-12). */
@@ -277,10 +391,11 @@ export class StationEngine {
   private readonly floorPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -FLOOR_TOP);
   private readonly pointer = new THREE.Vector2();
   private pointerDownAt: { x: number; y: number } | null = null;
-  private collisionCache: { fixed: readonly Obstacle[]; decor: readonly Obstacle[]; all: Obstacle[] } | null = null;
-  private readonly queueLeads = new Map<string, QueueLead>();
-  private waitingLeads: readonly QueueLeadInput[] = [];
-  private queueOverflow = 0;
+  /** Clicar e segurar arrasta a vista; andar ou trocar de modo devolve a câmera ao personagem. */
+  private readonly cameraPan = new THREE.Vector3();
+  private panFrom: { x: number; y: number } | null = null;
+  private isPanning = false;
+  private collisionCache: { fixed: readonly Obstacle[]; decor: readonly Obstacle[]; warehouse: readonly Obstacle[]; all: Obstacle[] } | null = null;
   private frameId = 0;
   private elapsed = 0;
   private isDisposed = false;
@@ -326,16 +441,26 @@ export class StationEngine {
     Object.assign(sun.shadow.camera, { left: -50, right: 50, top: 40, bottom: -40, near: 1, far: 200 });
     sun.shadow.bias = -0.0008;
     this.scene.add(sun);
+    this.scene.add(this.selectionRing);
+    this.scene.add(this.measureTool.group);
 
     this.materials = createStationMaterials();
     this.sharedMaterials = new Set(Object.values(this.materials).flatMap((value) => (value instanceof THREE.Material ? [value] : [])));
     this.sharedMaterials.add(this.lockMaterial);
     this.portals = new PortalEffects(this.scene, this.reduceMotion);
     this.particles = new ParticleEffects(this.scene, this.reduceMotion);
-    this.decor = new DecorLayer(this.scene, this.library, (root) => this.bindEnvironment(root), this.sharedMaterials, (hiddenIds) =>
-      this.options.onEvent({ type: "decorHidden", ids: [...hiddenIds] }),
-    );
-    this.layout = resolveLayout(options.templateKey, options.roomNames);
+    this.warehouseCrew = new WarehouseCrew({ scene: this.scene, sharedMaterials: this.sharedMaterials, bindEnvironment: (root) => this.bindEnvironment(root) });
+    this.taskOperators = new TaskOperatorsLayer({ scene: this.scene, sharedMaterials: this.sharedMaterials, bindEnvironment: (root) => this.bindEnvironment(root) });
+    this.decor = new DecorLayer(this.scene, this.library, (root) => this.bindEnvironment(root), this.sharedMaterials, (hiddenIds) => {
+      this.options.onEvent({ type: "decorHidden", ids: [...hiddenIds] });
+      this.productionFloor?.refreshWaitingSpots();
+      // Móvel com função mudou de lugar: atendentes e fila vão para os lugares novos (spec 0131, seção 15).
+      this.chatScenes.forEach((scene, roomKey) => scene.set(this.chatInputs.get(roomKey) ?? EMPTY_CHAT_INPUT));
+      this.warehouseCrew.set(this.decor.roleItems(), this.characters);
+    this.applyTaskOperators();
+    });
+    this.layout = resolveLayout(options.templateKey, options.roomNames, options.rooms);
+    this.vehicleOverrides = options.rooms?.vehicleOverrides ?? {};
     this.finish = new FinishPipeline(this.renderer, this.scene, this.camera, (tier) => this.options.onEvent({ type: "qualityChange", tier }));
 
     this.resizeObserver = new ResizeObserver(() => this.resize());
@@ -352,7 +477,7 @@ export class StationEngine {
 
   async start(): Promise<void> {
     try {
-      await Promise.all([this.library.loadFurniture(), this.library.loadCharacters()]);
+      await Promise.all([this.library.loadFurniture(), this.library.loadPeople()]);
     } catch (error) {
       if (this.isDisposed) return;
       console.error("[orbita-station] falha ao carregar os modelos 3D", error);
@@ -360,11 +485,11 @@ export class StationEngine {
       return;
     }
     // Saiu da página durante o carregamento: nada é adicionado a uma cena já liberada (CB-6).
-    if (this.isDisposed || !this.library.characters) return;
-    this.characters = new CharacterFactory(this.library.characters);
+    if (this.isDisposed || !this.library.people) return;
+    this.characters = new CharacterFactory(this.library.people);
     this.rebuildStation();
     this.spawnPlayer(this.options.look);
-    this.setWaitingLeads(this.waitingLeads, this.queueOverflow);
+    this.rebuildChatScenes();
     void this.decor.setItems(this.decorItems);
     this.resize();
     this.timer.reset();
@@ -373,18 +498,17 @@ export class StationEngine {
   }
 
   /** Remonta a estação com outro modelo ou outros nomes de sala. Quem fica fora do piso novo volta ao Terminal (RF-3). */
-  setStation(templateKey: string, roomNames: Readonly<Record<string, string>>) {
-    this.layout = resolveLayout(templateKey, roomNames);
+  setStation(templateKey: string, roomNames: Readonly<Record<string, string>>, rooms: StationRooms | null) {
+    this.layout = resolveLayout(templateKey, roomNames, rooms);
+    this.vehicleOverrides = rooms?.vehicleOverrides ?? {};
     if (!this.characters) return;
     this.rebuildStation();
     // A sala do chat pode ter mudado de lugar ou sumido: a fila é remontada do zero, sem portal.
-    this.queueLeads.forEach((lead) => disposeObject(lead.rig.root, this.sharedMaterials));
-    this.queueLeads.clear();
-    this.setWaitingLeads(this.waitingLeads, this.queueOverflow);
+    this.rebuildChatScenes();
     if (!this.player || !this.built) return;
     this.player.route = [];
     const { x, z } = this.player.position;
-    const isStillOnFloor = isWalkable(this.layout, x, z, this.isRoomOpen) && !hitsObstacle(this.collisionObstacles(), x, z, PLAYER_RADIUS);
+    const isStillOnFloor = isWalkable(this.layout, x, z, this.isRoomOpen) && !hitsObstacle(this.playerObstacles(), x, z, PLAYER_RADIUS);
     if (!isStillOnFloor) {
       const spawn = spawnPoint(this.layout);
       this.player.position.set(spawn.x, 0, spawn.z);
@@ -410,6 +534,7 @@ export class StationEngine {
 
   setMode(mode: StationMode) {
     this.mode = mode;
+    this.cameraPan.set(0, 0, 0);
   }
 
   /** O estúdio cobre a estação: pausar evita desenhar a cena inteira por baixo dele à toa. */
@@ -424,8 +549,18 @@ export class StationEngine {
     const doorRoute = planRouteToRoom(this.layout, this.player.position, room, !this.isRoomOpen(room));
     const target = doorRoute[doorRoute.length - 1];
     // O destino continua o da porta (dentro da sala, ou no corredor se ela está trancada); o caminho desvia dos móveis.
-    const path = findPath(this.layout, this.collisionObstacles(), this.player.position, target, this.isRoomOpen) ?? doorRoute;
+    const path = findPath(this.layout, this.playerObstacles(), this.player.position, target, this.isRoomOpen) ?? doorRoute;
     this.player.route = path.map(toFloorPoint);
+  }
+
+  /** Anda até o ponto do piso sob o clique, desviando dos móveis. Sala trancada: para no lugar livre mais perto. */
+  private walkToScreenPoint(event: PointerEvent) {
+    if (!this.player || !this.built) return;
+    const ndc = this.toNdc(event);
+    const point = this.floorPointAt(ndc.x, ndc.y);
+    if (!point) return;
+    const path = findPath(this.layout, this.playerObstacles(), this.player.position, point, this.isRoomOpen);
+    if (path) this.player.route = path.map(toFloorPoint);
   }
 
   /** Anda até perto de um colega, desviando dos móveis. Colega em sala trancada não é alcançável (RF-8). */
@@ -433,76 +568,145 @@ export class StationEngine {
     const remote = this.remotes.get(id);
     if (!remote?.hasPosition || !this.player || !this.built || (remote.room && !this.isRoomOpen(remote.room))) return;
     const from = this.player.position;
-    const path = findPath(this.layout, this.collisionObstacles(), from, remote.position, this.isRoomOpen);
+    const path = findPath(this.layout, this.playerObstacles(), from, remote.position, this.isRoomOpen);
     if (!path) return;
     // Para um pouco antes, em vez de entrar no colega.
     this.player.route = stopShortOf(from, path, 1.2).map(toFloorPoint);
   }
 
   /**
-   * Fila de leads do NasaChat (spec 0121, RF-10). Quem entrou na lista chega pelo portal; quem saiu vai embora por ele.
-   * `overflow`: quantos esperam além dos que cabem na sala ("+N aguardando").
+   * Fila, balcão e guichês de cada sala de NasaChat (specs 0121, 0130 e 0131), pela chave da sala. `selfUserId`: quem
+   * olha não senta no balcão, anda com o próprio personagem; o mesmo vale para os colegas ao vivo (spec 0130, RF-8).
    */
-  setWaitingLeads(leads: readonly QueueLeadInput[], overflow: number) {
-    this.waitingLeads = leads.slice(0, QUEUE_SPOTS);
-    this.queueOverflow = overflow;
-    const chat = this.chatRoom();
-    if (!this.characters || !chat) return;
-    const door = doorWaypoints(chat);
-    const wanted = new Set(this.waitingLeads.map((lead) => lead.id));
-    this.queueLeads.forEach((lead, id) => {
-      if (wanted.has(id) || lead.state === "leaving") return;
-      lead.state = "leaving";
-      lead.route = [door.inside, door.outside].map(toFloorPoint);
-    });
-    this.waitingLeads.forEach((input, index) => {
-      const spot = this.queueSpot(chat, index);
-      const existing = this.queueLeads.get(input.id);
-      if (existing && existing.state !== "leaving") {
-        existing.name = input.name;
-        // Ainda chegando pela porta: troca só o destino final, para não cortar caminho pela parede.
-        existing.route = existing.state === "arriving" && existing.route.length > 1 ? [existing.route[0], spot] : [spot];
-        return;
-      }
-      if (existing) {
-        disposeObject(existing.rig.root, this.sharedMaterials);
-        this.queueLeads.delete(input.id);
-      }
-      const rig = this.characters!.build(leadLook(input.id));
-      this.bindEnvironment(rig.root);
-      rig.root.visible = false;
-      this.scene.add(rig.root);
-      const lead: QueueLead = {
-        name: input.name,
-        rig,
-        position: new THREE.Vector3(door.outside.x, 0, door.outside.z),
-        route: [toFloorPoint(door.inside), spot],
-        state: "arriving",
-        isHidden: true,
-      };
-      this.queueLeads.set(input.id, lead);
-      this.portals.open(door.outside.x, door.outside.z, {
-        onOpen: () => {
-          lead.isHidden = false;
-        },
+  setChatRooms(inputs: ReadonlyMap<string, ChatRoomInput>, selfUserId: string) {
+    this.chatInputs = inputs;
+    this.selfUserId = selfUserId;
+    const appearInPlace = !this.hasChatInputs;
+    this.hasChatInputs = true;
+    this.chatScenes.forEach((scene, roomKey) => scene.set(inputs.get(roomKey) ?? EMPTY_CHAT_INPUT, appearInPlace));
+  }
+
+  /** Workspaces das salas de Produção, pela chave da sala: colunas, cartões e quem trabalha em cada elevador. */
+  setProductionRooms(inputs: ReadonlyMap<string, ProductionRoomInput>) {
+    this.productionInputs = inputs;
+    const appearInPlace = !this.hasProductionInputs;
+    this.hasProductionInputs = true;
+    this.productionFloor?.setInputs(inputs, appearInPlace);
+  }
+
+  /** Liga o modo mover: uma cópia transparente do objeto segue o mouse; o clique solta e o Esc cancela. */
+  startMove(target: ProductionTarget, isDrag = false) {
+    this.cancelMove();
+    const object = this.productionFloor?.objectOf(target);
+    if (!object) return;
+    const ghost = object.clone(true);
+    const materials: THREE.Material[] = [];
+    ghost.traverse((child) => {
+      if (!(child instanceof THREE.Mesh)) return;
+      const list: THREE.Material[] = Array.isArray(child.material) ? child.material : [child.material];
+      const copies = list.map((material) => {
+        const copy = material.clone();
+        copy.transparent = true;
+        copy.opacity = 0.45;
+        copy.depthWrite = false;
+        materials.push(copy);
+        return copy;
       });
+      child.material = Array.isArray(child.material) ? copies : copies[0];
     });
+    ghost.quaternion.copy(object.getWorldQuaternion(new THREE.Quaternion()));
+    const position = object.getWorldPosition(new THREE.Vector3());
+    ghost.position.set(position.x, position.y, position.z);
+    this.scene.add(ghost);
+    this.moving = { target, ghost, materials, isDrag, footprint: measureFootprint(object) };
+    this.renderer.domElement.style.cursor = "crosshair";
+    this.options.onEvent({ type: "moveStart", target, isDrag });
+  }
+
+  cancelMove() {
+    if (!this.moving) return;
+    this.scene.remove(this.moving.ghost);
+    this.moving.materials.forEach((material) => material.dispose());
+    this.moving = null;
+    this.renderer.domElement.style.cursor = "";
+    this.options.onEvent({ type: "moveEnd" });
+  }
+
+  isMoving(): boolean {
+    return this.moving !== null;
+  }
+
+  /** Anel do objeto escolhido: acompanha o objeto (o veículo pode estar andando) e pulsa. */
+  private updateSelectionRing() {
+    const object = this.selection ? this.productionFloor?.objectOf(this.selection) : null;
+    if (!object || !object.visible) {
+      this.selectionRing.visible = false;
+      return;
+    }
+    const position = object.getWorldPosition(new THREE.Vector3());
+    const pulse = this.reduceMotion ? 0.5 : (Math.sin(this.elapsed * 4) + 1) / 2;
+    this.selectionRing.visible = true;
+    this.selectionRing.position.set(position.x, 0.32, position.z);
+    this.selectionRing.scale.setScalar(this.selectionRadius * (1 + pulse * 0.12));
+    const material = this.selectionRing.material as THREE.MeshBasicMaterial;
+    material.opacity = 0.45 + pulse * 0.55;
+    material.color.setHSL(0.52, 1, 0.55 + pulse * 0.2);
+  }
+
+  /** Cópia-fonte do objeto escolhido para a prévia 3D do painel (seção 13). `null`: o objeto não está na cena. */
+  previewSource(target: ProductionTarget): THREE.Object3D | null {
+    return this.productionFloor?.objectOf(target) ?? null;
+  }
+
+  /** Objeto escolhido no painel: ganha um anel de luz pulsando em volta, que acompanha o objeto. `null` tira. */
+  setSelection(target: ProductionTarget | null) {
+    this.selection = target;
+    if (!target) {
+      this.selectionRing.visible = false;
+      return;
+    }
+    const object = this.productionFloor?.objectOf(target);
+    if (!object) return;
+    const size = new THREE.Box3().setFromObject(object).getSize(new THREE.Vector3());
+    this.selectionRadius = Math.max(size.x, size.z) * 0.6 + 0.4;
+  }
+
+  /**
+   * Tamanho das etiquetas da Produção conforme o zoom: 1 na vista normal do personagem, menor quando a câmera se afasta
+   * (mapa ou roda do mouse), para não cobrir os veículos.
+   */
+  labelScale(): number {
+    const metersOnScreen = this.visibleHeight / this.camera.zoom;
+    return THREE.MathUtils.clamp(this.playHeight() / metersOnScreen, 0.35, 1);
+  }
+
+  carLabels(): CarLabel[] {
+    if (this.viewWidth === 0) return [];
+    return this.productionFloor?.carLabels() ?? [];
+  }
+
+  liftLabels(): LiftLabel[] {
+    if (this.viewWidth === 0) return [];
+    return this.productionFloor?.liftLabels() ?? [];
   }
 
   queueLabels(): QueueLabel[] {
     if (this.viewWidth === 0) return [];
-    const labels: QueueLabel[] = [];
-    this.queueLeads.forEach((lead, id) => {
-      if (!lead.rig.root.visible || lead.state === "leaving") return;
-      labels.push({ id, overflow: 0, ...this.toScreen(lead.position.x, 2.3, lead.position.z) });
-    });
-    const chat = this.chatRoom();
-    if (chat && this.queueOverflow > 0 && this.isRoomOpen(chat)) {
-      // Ao lado da primeira fileira, para não cobrir o tempo de ninguém.
-      const spot = this.queueSpot(chat, 3);
-      labels.push({ id: null, overflow: this.queueOverflow, ...this.toScreen(spot.x + 1.6, 1.6, spot.z) });
-    }
-    return labels;
+    return [...this.chatScenes.values()].flatMap((scene) => scene.queueLabels(this.isRoomOpen(scene.room)));
+  }
+
+  counterLabels(): CounterLabel[] {
+    if (this.viewWidth === 0) return [];
+    return [...this.chatScenes.values()].flatMap((scene) => scene.counterLabels());
+  }
+
+  servingLabels(): ServingLabel[] {
+    if (this.viewWidth === 0) return [];
+    return [...this.chatScenes.values()].flatMap((scene) => scene.servingLabels());
+  }
+
+  roomsOfKind(kind: RoomLayout["kind"]): RoomLayout[] {
+    return this.layout.rooms.filter((room) => room.kind === kind);
   }
 
   firstRoomOfKind(kind: RoomLayout["kind"]): RoomLayout | null {
@@ -514,6 +718,29 @@ export class StationEngine {
     this.decorItems = items;
     // Antes de os modelos da estação carregarem, a textura compartilhada ainda não existe: espera o `start`.
     if (this.characters) void this.decor.setItems(items);
+  }
+
+  /** Liga, atualiza ou desliga o editor da planta do galpão. Sem galpão desenhado, não liga. */
+  setAreaEditor(state: AreaEditorState | null) {
+    const frame = this.nerpWarehouse?.planFrame ?? null;
+    if (!state || !frame) {
+      this.areaEditor?.layer.dispose();
+      this.areaEditor = null;
+      this.areaDrag = null;
+      this.nerpWarehouse?.setAreasHidden(false);
+      return;
+    }
+    this.areaEditor ??= { layer: new AreaEditorLayer(frame.root, frame.widthM, frame.lengthM), state };
+    this.areaEditor.state = state;
+    this.areaEditor.layer.render(state.areas, state.selectedKey);
+    this.nerpWarehouse?.setAreasHidden(true);
+  }
+
+  /** Ponto do piso sob o ponteiro em metros da planta do galpão. */
+  private planPointAt(event: PointerEvent) {
+    const ndc = this.toNdc(event);
+    const point = this.floorPointAt(ndc.x, ndc.y);
+    return point && this.nerpWarehouse ? this.nerpWarehouse.planPointOf(point) : null;
   }
 
   setDecorMode(isOn: boolean, isFollowingCenter: boolean) {
@@ -571,6 +798,16 @@ export class StationEngine {
   playEmote(key: EmoteKey) {
     if (!this.player) return;
     playEmoteOn(this.player.rig, key);
+  }
+
+  /** Brilho de quem ganhou pontos (spec 0143): o próprio personagem e, pelo LiveKit, o de um colega. */
+  playSparkle() {
+    if (this.player) this.particles.sparkle(this.player.position.x, this.player.position.z);
+  }
+
+  remoteSparkle(id: string) {
+    const remote = this.remotes.get(id);
+    if (remote?.hasPosition) this.particles.sparkle(remote.position.x, remote.position.z);
   }
 
   remoteEmote(id: string, key: EmoteKey) {
@@ -668,56 +905,86 @@ export class StationEngine {
   }
 
   private toScreen(x: number, y: number, z: number) {
-    this.labelPoint.set(x, y, z).project(this.camera);
+    // Visão do avatar: rótulo atrás de quem olha ou longe (em outra sala, através da parede) fica fora da tela.
+    if (this.isAvatarView && this.firstPerson.camera.position.distanceTo(this.labelPoint.set(x, y, z)) > AVATAR_LABEL_RANGE_M) return OFF_SCREEN;
+    // Vista de cima: etiqueta de algo que está debaixo de um telhado fechado ficaria solta em cima das telhas. Ela só
+    // aparece quando o telhado está transparente (o personagem debaixo dele, ou o mapa) e na visão do avatar.
+    if (!this.isAvatarView && this.isUnderSolidRoof(x, z)) return OFF_SCREEN;
+    this.labelPoint.set(x, y, z).project(this.renderCamera);
+    if (this.labelPoint.z > 1) return OFF_SCREEN;
     return { x: ((this.labelPoint.x + 1) / 2) * this.viewWidth, y: ((1 - this.labelPoint.y) / 2) * this.viewHeight };
   }
 
-  private chatRoom(): RoomLayout | null {
-    return this.firstRoomOfKind("chat");
+  private isUnderSolidRoof(x: number, z: number): boolean {
+    return !!this.built?.roofs.some((roof) => roof.opacity > 0.5 && x > roof.rect.minX && x < roof.rect.maxX && z > roof.rect.minZ && z < roof.rect.maxZ);
   }
 
-  private queueSpot(chat: RoomLayout, index: number): THREE.Vector3 {
-    return toFloorPoint(chatQueueSpot(chat, index));
-  }
-
-  private updateQueue(delta: number) {
-    const chat = this.chatRoom();
-    const isChatVisible = !!chat && this.isRoomOpen(chat);
-    this.queueLeads.forEach((lead, id) => {
-      const target = lead.route[0];
-      let isWalking = false;
-      if (target && !lead.isHidden) {
-        const toTarget = target.clone().sub(lead.position).setY(0);
-        const distance = toTarget.length();
-        const stride = QUEUE_WALK_SPEED * delta;
-        if (distance <= stride) {
-          lead.position.copy(target);
-          lead.route.shift();
-        } else {
-          lead.position.addScaledVector(toTarget.normalize(), stride);
-          lead.rig.root.rotation.y = Math.atan2(toTarget.x, toTarget.z);
-          isWalking = true;
-        }
-      }
-      if (!lead.route.length && lead.state === "arriving") lead.state = "waiting";
-      if (lead.state === "waiting" && !lead.route.length && chat) lead.rig.root.rotation.y = chat.towardDoor > 0 ? Math.PI : 0;
-      // Chegou ao corredor depois de atendido: some no portal e só então é liberado.
-      if (lead.state === "leaving" && !lead.route.length && !lead.isHidden) {
-        lead.isHidden = true;
-        this.queueLeads.delete(id);
-        this.leavingRigs.add(lead.rig);
-        this.portals.open(lead.position.x, lead.position.z, {
-          onOpen: () => {
-            this.leavingRigs.delete(lead.rig);
-            disposeObject(lead.rig.root, this.sharedMaterials);
+  /** As salas de chat e de Produção podem ter mudado de lugar, de tamanho ou sumido: são remontadas do zero, sem portal. */
+  private rebuildChatScenes() {
+    this.chatScenes.forEach((scene) => scene.dispose());
+    this.chatScenes.clear();
+    if (!this.characters) return;
+    const productionRooms = this.layout.rooms.filter((room) => room.kind === "production");
+    if (productionRooms.length && !this.productionFloor) {
+      this.vehicleLibrary ??= new VehicleLibrary();
+      this.productionFloor = new ProductionFloor(this.characters, this.vehicleLibrary, {
+        scene: this.scene,
+        sharedMaterials: this.sharedMaterials,
+        bindEnvironment: (root) => this.bindEnvironment(root),
+        toScreen: (x, y, z) => this.toScreen(x, y, z),
+        isRoomOpen: (room) => this.isRoomOpen(room),
+        findVehicleRoute: (from, to, roomKeys, cardId) => findVehiclePath(this.layout, this.vehicleObstacles(from, to, cardId), from, to, roomKeys),
+        vehicleOverride: (cardId) => this.vehicleOverrides[cardId] ?? null,
+        vehicleGate: (near) => {
+          const gate = nearestGate(this.layout, near, "vehicles");
+          return gate ? gateInside(gate) : null;
+        },
+        isPersonNear: (x, z, radius) => this.peopleObstacles(true).some((person) => Math.hypot(person.x - x, person.z - z) < radius),
+        isAreaDecorated: (area) =>
+          this.decor.obstacles.some((item) => Math.abs(item.x - area.x) < item.halfWidth + area.halfWidth && Math.abs(item.z - area.z) < item.halfDepth + area.halfDepth),
+      });
+    }
+    this.productionFloor?.setRooms(productionRooms);
+    this.productionFloor?.setInputs(this.productionInputs);
+    this.applyNerpWarehouse();
+    this.warehouseCrew.set(this.decor.roleItems(), this.characters);
+      this.applyTaskOperators();
+    this.layout.rooms
+      .filter((room) => room.kind === "chat")
+      .forEach((room) => {
+        const scene = new ChatRoomScene(room, this.characters!, {
+          scene: this.scene,
+          sharedMaterials: this.sharedMaterials,
+          bindEnvironment: (root) => this.bindEnvironment(root),
+          toScreen: (x, y, z) => this.toScreen(x, y, z),
+          openPortal: (x, z, onOpen) => this.portals.open(x, z, { onOpen }),
+          retire: (rig, onGone) => {
+            this.leavingRigs.add(rig);
+            onGone(() => {
+              this.leavingRigs.delete(rig);
+              disposeObject(rig.root, this.sharedMaterials);
+            });
           },
+          peopleGate: (near) => {
+            const gate = nearestGate(this.layout, near, "people");
+            return gate ? gateInside(gate) : null;
+          },
+          walkRoute: (from, to) => findPath(this.layout, this.collisionObstacles(), from, to, () => true),
+          spots: () => this.chatSpotsFor(room),
         });
-        return;
-      }
-      lead.rig.root.position.copy(lead.position);
-      lead.rig.root.visible = isChatVisible && !lead.isHidden;
-      lead.rig.update(delta, isWalking);
-    });
+        scene.set(this.chatInputs.get(room.key) ?? EMPTY_CHAT_INPUT, true);
+        this.chatScenes.set(room.key, scene);
+      });
+  }
+
+  private updateChatRooms(delta: number) {
+    const walkingUserIds = new Set([this.selfUserId, ...this.remotes.keys()]);
+    this.chatScenes.forEach((scene) => scene.update(delta, this.isRoomOpen(scene.room), walkingUserIds));
+    this.productionFloor?.update(delta);
+    this.nerpWarehouse?.update(delta, this.reduceMotion);
+    this.warehouseCrew.update(delta);
+    this.taskOperators.update(delta);
+    this.updateSelectionRing();
   }
 
   remoteLabels(): RemoteLabel[] {
@@ -725,7 +992,10 @@ export class StationEngine {
     const labels: RemoteLabel[] = [];
     this.remotes.forEach((remote, id) => {
       if (!remote.rig.root.visible) return;
-      this.labelPoint.set(remote.position.x, 2.35, remote.position.z).project(this.camera);
+      if (this.isAvatarView && this.firstPerson.camera.position.distanceTo(remote.position) > AVATAR_LABEL_RANGE_M) return;
+      this.labelPoint.set(remote.position.x, 2.35, remote.position.z).project(this.renderCamera);
+      // Atrás de quem olha (visão do avatar), a projeção cai no lado oposto da tela: sem rótulo.
+      if (this.labelPoint.z > 1) return;
       labels.push({
         id,
         name: remote.name,
@@ -739,7 +1009,7 @@ export class StationEngine {
   roomLabels(): RoomLabel[] {
     if (this.viewWidth === 0) return [];
     return this.layout.rooms.map((room) => {
-      this.labelPoint.set(room.cx, 2.6, room.cz).project(this.camera);
+      this.labelPoint.set(room.cx, 2.6, room.cz).project(this.renderCamera);
       return {
         key: room.key,
         name: room.name,
@@ -790,13 +1060,139 @@ export class StationEngine {
     return new StudioPreview(host, this.characters, look);
   }
 
+  /** Câmera que desenha e que o clique usa: a do avatar, fora do mapa; senão a de cima. */
+  private get renderCamera(): THREE.Camera {
+    return this.viewMode !== "top" && this.mode !== "map" && this.player ? this.firstPerson.camera : this.camera;
+  }
+
+  get isAvatarView() {
+    return this.viewMode !== "top" && this.mode !== "map";
+  }
+
+  /** Vista de cima ou visão do avatar (spec 0141). */
+  setViewMode(viewMode: StationViewMode) {
+    this.viewMode = viewMode;
+    this.firstPerson.setThirdPerson(viewMode === "third");
+    this.cameraPan.set(0, 0, 0);
+  }
+
   /** Joystick de toque: x para a direita e y para cima da tela, de -1 a 1. */
   setMoveInput(x: number, y: number) {
     this.joystick.set(x, y);
   }
 
+  /** Galpão do WMS do NERP numa sala NERP (spec 0134). `null`: nenhum galpão desenhado. */
+  setNerpWarehouse(input: NerpWarehouseInput | null) {
+    this.nerpWarehouseInput = input;
+    this.applyNerpWarehouse();
+  }
+
+  /** Busca, filtro e seleção: só repinta as caixas e etiquetas. */
+  setNerpWarehouseView(view: NerpWarehouseView) {
+    if (!this.nerpWarehouseInput) return;
+    this.nerpWarehouseInput = { ...this.nerpWarehouseInput, view };
+    this.nerpWarehouse?.applyView(this.nerpWarehouseInput.snapshot, view);
+  }
+
+  /** Leva a vista até um endereço do galpão (resultado da busca). */
+  focusNerpCell(shelfId: string) {
+    const point = this.nerpWarehouse?.cellWorldPosition(shelfId);
+    if (!point || !this.player) return;
+    this.cameraPan.set(point.x - this.player.position.x, 0, point.z - this.player.position.z);
+  }
+
+  /** Porta-paletes do galpão que passam da parede da sala NERP (sala menor que o galpão). */
+  get nerpOutsideRackCount() {
+    return this.nerpWarehouse?.outsideRackCount ?? 0;
+  }
+
+  private applyNerpWarehouse() {
+    const input = this.nerpWarehouseInput;
+    const room = input ? this.layout.rooms.find((candidate) => candidate.key === input.roomKey && candidate.kind === "nerp") : undefined;
+    if (!room || !input) {
+      this.nerpWarehouse?.set(null, null, { highlightShelfIds: null, selectedShelfId: null, pinnedShelfId: null });
+      this.dockTrucks?.set(null, null);
+      this.applyTaskOperators();
+      return;
+    }
+    this.nerpWarehouse ??= new NerpWarehouseLayer(this.scene);
+    this.nerpWarehouse.set(room, input.snapshot, input.view, input.qrBaseUrl);
+    this.applyTaskOperators();
+    if (input.snapshot.loads?.length || room.docks?.length || this.dockTrucks) {
+      this.dockTrucks ??= new DockTrucksLayer(this.scene);
+      this.dockTrucks.set(room, input.snapshot);
+    }
+  }
+
+  /** Operador real (spec 0137): quem tem tarefa em andamento fica no endereço da tarefa e some do equipamento. */
+  private applyTaskOperators() {
+    const input = this.nerpWarehouseInput;
+    const placed = this.taskOperators.set(input?.snapshot ?? null, input ? this.nerpWarehouse : null, input?.operatorLooks ?? {}, this.characters);
+    this.warehouseCrew.setHiddenUserIds(placed);
+  }
+
+  /** Régua (dois cliques medem a distância; Shift no segundo mede só a altura). Desligar apaga as medidas. */
+  setMeasureMode(isOn: boolean) {
+    this.isMeasureMode = isOn;
+    if (!isOn) this.measureTool.clear();
+    this.renderer.domElement.style.cursor = isOn ? "crosshair" : "";
+  }
+
+  clearMeasurements() {
+    this.measureTool.clear();
+    this.options.onEvent({ type: "measure", pending: false, distance: null });
+  }
+
+  /** Ponto da superfície sob o cursor: o primeiro objeto visível e sólido; sem nenhum, o chão. */
+  private surfacePointAt(event: PointerEvent): THREE.Vector3 | null {
+    const ndc = this.toNdc(event);
+    this.pointer.set(ndc.x, ndc.y);
+    this.raycaster.setFromCamera(this.pointer, this.renderCamera);
+    const playerRoot = this.player?.rig.root;
+    const isShown = (object: THREE.Object3D) => {
+      for (let node: THREE.Object3D | null = object; node; node = node.parent) {
+        if (!node.visible || node === this.measureTool.group || node === playerRoot) return false;
+      }
+      return true;
+    };
+    const hit = this.raycaster.intersectObjects(this.scene.children, true).find(({ object }) => {
+      if (!(object instanceof THREE.Mesh) || !isShown(object)) return false;
+      const materials: THREE.Material[] = Array.isArray(object.material) ? object.material : [object.material];
+      // Telhado transparente (personagem debaixo dele) e vidro deixam o clique passar.
+      return materials.some((material) => !material.transparent || material.opacity >= 0.5);
+    });
+    return hit ? hit.point.clone() : this.floorPointAt(ndc.x, ndc.y);
+  }
+
+  setOrbitMode(isOn: boolean) {
+    this.isOrbitMode = isOn;
+    this.renderer.domElement.style.cursor = isOn ? "grab" : "";
+  }
+
+  resetCameraAngle() {
+    this.cameraYaw = DEFAULT_CAMERA_YAW;
+    this.cameraPitch = DEFAULT_CAMERA_PITCH;
+    this.applyCameraAngle();
+  }
+
+  private orbitCamera(deltaX: number, deltaY: number) {
+    this.cameraYaw -= deltaX * ORBIT_RADIANS_PER_PX;
+    this.cameraPitch = THREE.MathUtils.clamp(this.cameraPitch + deltaY * ORBIT_RADIANS_PER_PX, MIN_CAMERA_PITCH, MAX_CAMERA_PITCH);
+    this.applyCameraAngle();
+  }
+
+  // As setas, o joystick e o arraste da vista andam "para cima da tela": acompanham a direção para onde a câmera olha.
+  private applyCameraAngle() {
+    const horizontal = Math.cos(this.cameraPitch) * CAMERA_DISTANCE;
+    this.cameraOffset.set(Math.sin(this.cameraYaw) * horizontal, Math.sin(this.cameraPitch) * CAMERA_DISTANCE, Math.cos(this.cameraYaw) * horizontal);
+    this.screenUp.set(-this.cameraOffset.x, 0, -this.cameraOffset.z).normalize();
+    this.screenRight.set(-this.screenUp.z, 0, this.screenUp.x);
+  }
+
   zoomBy(factor: number) {
-    this.camera.zoom = THREE.MathUtils.clamp(this.camera.zoom * factor, MIN_ZOOM, MAX_ZOOM);
+    // Afastar até caber a estação inteira (um terreno de 69 m não cabia no limite fixo).
+    const minZoom = Math.min(MIN_ZOOM, this.playHeight() / this.mapHeight());
+    this.camera.zoom = THREE.MathUtils.clamp(this.camera.zoom * factor, minZoom, MAX_ZOOM);
     this.camera.updateProjectionMatrix();
   }
 
@@ -808,6 +1204,9 @@ export class StationEngine {
   dispose() {
     this.isDisposed = true;
     cancelAnimationFrame(this.frameId);
+    this.measureTool.dispose();
+    this.selectionRing.geometry.dispose();
+    (this.selectionRing.material as THREE.Material).dispose();
     this.resizeObserver.disconnect();
     window.removeEventListener("keydown", this.handleKeyDown);
     window.removeEventListener("keyup", this.handleKeyUp);
@@ -824,8 +1223,15 @@ export class StationEngine {
     this.remotes.clear();
     this.leavingRigs.forEach((rig) => disposeObject(rig.root, this.sharedMaterials));
     this.leavingRigs.clear();
-    this.queueLeads.forEach((lead) => disposeObject(lead.rig.root, this.sharedMaterials));
-    this.queueLeads.clear();
+    this.chatScenes.forEach((scene) => scene.dispose());
+    this.chatScenes.clear();
+    this.productionFloor?.dispose();
+    this.nerpWarehouse?.dispose();
+    this.dockTrucks?.dispose();
+    this.areaEditor?.layer.dispose();
+    this.warehouseCrew.dispose();
+    this.taskOperators.dispose();
+    this.vehicleLibrary?.dispose();
     this.portals.dispose();
     this.particles.dispose();
     this.thumbnails?.dispose();
@@ -845,12 +1251,16 @@ export class StationEngine {
 
   private rebuildStation() {
     if (this.built) disposeObject(this.built.root, this.sharedMaterials);
-    const built = buildStation(this.layout, this.materials, this.library);
+    const built = buildStation(this.layout, this.materials);
     this.built = built;
     // Faixa vermelha no alto da porta das salas trancadas: dá para ver de longe, antes de esbarrar (RF-3).
     this.layout.rooms.forEach((room) => {
       if (this.isRoomOpen(room)) return;
-      addBox(built.root, DOOR_WIDTH, 0.18, 0.72, this.lockMaterial, room.cx, 2.3, room.cz + room.towardDoor * (ROOM_DEPTH / 2));
+      if (room.isOpenAir) return;
+      room.doors.forEach((door) => {
+        const isAlongX = door.outX === 0;
+        addBox(built.root, isAlongX ? door.width : 0.72, 0.18, isAlongX ? 0.72 : door.width, this.lockMaterial, door.x, 2.3, door.z);
+      });
     });
     this.doorShake.clear();
     this.bindEnvironment(built.root);
@@ -858,14 +1268,88 @@ export class StationEngine {
     this.decor.setStation(this.layout, this.isRoomOpen);
   }
 
+  /**
+   * Cadeiras de atendente e lugares da fila de uma sala de Atendimento, pelos móveis com função que estão nela (spec
+   * 0131, RF-58 e RF-59). A fila usa primeiro as marcas de fila e depois as cadeiras de espera, do mais perto de uma
+   * cadeira de atendente para o mais longe.
+   */
+  private chatSpotsFor(room: RoomLayout): ChatSpots {
+    const inRoom = this.decor.roleItems().filter((item) => roomAt(this.layout, item.x, item.z)?.key === room.key);
+    const yawOf = (quarterTurns: number) => (quarterTurns * Math.PI) / 2;
+    const seats: AttendantSeat[] = inRoom
+      .filter((item) => item.role === "attendant_seat")
+      .map((item) => ({ x: item.x, z: item.z, yaw: yawOf(item.quarterTurns), userId: item.roleUserId ?? null }));
+    const back = localToWorld(room, 0, -room.towardDoor * (room.depth / 2));
+    const nearestSeat = (point: Point2) =>
+      seats.reduce<Point2>((best, seat) => (Math.hypot(seat.x - point.x, seat.z - point.z) < Math.hypot(best.x - point.x, best.z - point.z) ? seat : best), seats[0] ?? back);
+    const distance = (point: Point2) => {
+      const seat = nearestSeat(point);
+      return Math.hypot(seat.x - point.x, seat.z - point.z);
+    };
+    const placesOf = (role: "queue_spot" | "waiting_seat") =>
+      inRoom
+        .filter((item) => item.role === role)
+        .sort((first, second) => distance(first) - distance(second))
+        .map((item): QueuePlace => {
+          const isSeat = role === "waiting_seat";
+          const seat = nearestSeat(item);
+          return { x: item.x, z: item.z, yaw: isSeat ? yawOf(item.quarterTurns) : Math.atan2(seat.x - item.x, seat.z - item.z), isSeat };
+        });
+    return { seats, queue: [...placesOf("queue_spot"), ...placesOf("waiting_seat")] };
+  }
+
   private collisionObstacles(): Obstacle[] {
     const fixed = this.built?.obstacles ?? [];
     const decor = this.decor.obstacles;
+    const warehouse = this.nerpWarehouse?.obstacles ?? NO_OBSTACLES;
     const cache = this.collisionCache;
-    if (cache && cache.fixed === fixed && cache.decor === decor) return cache.all;
-    const all = [...fixed, ...decor];
-    this.collisionCache = { fixed, decor, all };
+    if (cache && cache.fixed === fixed && cache.decor === decor && cache.warehouse === warehouse) return cache.all;
+    const all = [...fixed, ...decor, ...warehouse];
+    this.collisionCache = { fixed, decor, warehouse, all };
     return all;
+  }
+
+  /**
+   * O que um veículo contorna: móveis, decoração, postos e os outros veículos parados. O posto de onde ele sai e o de
+   * destino não contam (ele sobe e desce deles), nem o que está colado no ponto de partida ou de chegada.
+   */
+  private vehicleObstacles(from: Point2, to: Point2, cardId: string): Obstacle[] {
+    const production = this.productionFloor?.solidObstacles({ type: "car", cardId }) ?? [];
+    return [...this.collisionObstacles(), ...production, ...this.peopleObstacles(true)].filter(
+      (obstacle) => !hitsObstacle([obstacle], from.x, from.z, VEHICLE_END_CLEARANCE) && !hitsObstacle([obstacle], to.x, to.z, VEHICLE_END_CLEARANCE),
+    );
+  }
+
+  /** O que o personagem não atravessa no caminho: móveis, decoração, postos e veículos parados. */
+  private playerObstacles(): Obstacle[] {
+    const production = this.productionFloor?.solidObstacles();
+    return production?.length ? [...this.collisionObstacles(), ...production] : this.collisionObstacles();
+  }
+
+  /**
+   * Obstáculos de um passo do personagem: os do caminho mais as pessoas (que andam, por isso ficam fora do caminho).
+   * O que já está encostado nele não conta: um veículo que estacionou em cima ou alguém que chegou junto não o prendem.
+   */
+  private stepObstacles(position: THREE.Vector3): Obstacle[] {
+    return [...this.playerObstacles(), ...this.peopleObstacles(false)].filter((obstacle) => !hitsObstacle([obstacle], position.x, position.z, PLAYER_RADIUS));
+  }
+
+  /** Quem está de pé na estação. `withPlayer`: inclui o próprio personagem (para não soltar um veículo em cima dele). */
+  private peopleObstacles(withPlayer: boolean): Obstacle[] {
+    const halfSize = withPlayer ? PLAYER_RADIUS : PERSON_HALF_SIZE;
+    return [
+      ...(withPlayer && this.player ? [this.player.position] : []),
+      ...[...this.remotes.values()].filter((remote) => remote.hasPosition && remote.rig.root.visible).map((remote) => remote.position),
+      ...[...this.chatScenes.values()].flatMap((scene) => scene.peoplePositions()),
+      ...(this.productionFloor?.workerPositions() ?? []),
+    ].map((person) => ({ x: person.x, z: person.z, halfWidth: halfSize, halfDepth: halfSize }));
+  }
+
+  /** O objeto arrastado, solto neste ponto, ficaria dentro de um móvel, de outro veículo, de um posto ou de alguém. */
+  private isMoveBlocked(x: number, z: number): boolean {
+    if (!this.moving?.footprint || !this.productionFloor) return false;
+    const footprint = footprintObstacles({ ...this.moving.footprint, x, z });
+    return obstaclesOverlap(footprint, [...this.collisionObstacles(), ...this.productionFloor.solidObstacles(this.moving.target), ...this.peopleObstacles(true)]);
   }
 
   private emitDecorState(state: DecorPlacementState | null) {
@@ -878,7 +1362,7 @@ export class StationEngine {
   /** Ponto do piso sob um ponto da tela (coordenadas normalizadas de -1 a 1). */
   private floorPointAt(ndcX: number, ndcY: number): THREE.Vector3 | null {
     this.pointer.set(ndcX, ndcY);
-    this.raycaster.setFromCamera(this.pointer, this.camera);
+    this.raycaster.setFromCamera(this.pointer, this.renderCamera);
     return this.raycaster.ray.intersectPlane(this.floorPlane, new THREE.Vector3());
   }
 
@@ -889,9 +1373,92 @@ export class StationEngine {
 
   private readonly handlePointerDown = (event: PointerEvent) => {
     this.pointerDownAt = { x: event.clientX, y: event.clientY };
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    this.pressedCar = null;
+    if (this.areaEditor) {
+      const point = this.planPointAt(event);
+      const hit = point ? this.areaEditor.layer.hit(point.x, point.y, this.areaEditor.state.selectedKey) : null;
+      const area = hit ? this.areaEditor.state.areas.find((candidate) => candidate.key === hit.key) : null;
+      if (hit && point && area) {
+        this.areaDrag = { ...hit, from: point, start: area.rect };
+        this.areaEditor.state.onSelect(hit.key);
+        this.renderer.domElement.setPointerCapture(event.pointerId);
+        return;
+      }
+    }
+    if (!this.moving && !this.isDecorMode && !this.isOrbitMode && !this.isMeasureMode) {
+      const ndc = this.toNdc(event);
+      this.pointer.set(ndc.x, ndc.y);
+      this.raycaster.setFromCamera(this.pointer, this.renderCamera);
+      const picked = this.productionFloor?.pick(this.raycaster);
+      if (picked?.type === "car") {
+        this.pressedCar = picked;
+        return;
+      }
+    }
+    this.panFrom = { x: event.clientX, y: event.clientY };
+    this.isPanning = false;
   };
 
   private readonly handlePointerMove = (event: PointerEvent) => {
+    if (this.areaDrag && this.areaEditor) {
+      const point = this.planPointAt(event);
+      if (point) this.areaEditor.state.onChange(this.areaDrag.key, this.areaEditor.layer.dragTo(this.areaDrag, point.x, point.y));
+      this.renderer.domElement.style.cursor = this.areaDrag.mode === "move" ? "grabbing" : "nwse-resize";
+      return;
+    }
+    if (this.pressedCar && this.pointerDownAt) {
+      const moved = Math.hypot(event.clientX - this.pointerDownAt.x, event.clientY - this.pointerDownAt.y);
+      if (moved <= DRAG_THRESHOLD_PX) return;
+      this.startMove(this.pressedCar, true);
+      this.pressedCar = null;
+      this.renderer.domElement.setPointerCapture(event.pointerId);
+      this.renderer.domElement.style.cursor = "grabbing";
+    }
+    if (this.panFrom && this.pointerDownAt) {
+      const moved = Math.hypot(event.clientX - this.pointerDownAt.x, event.clientY - this.pointerDownAt.y);
+      if (!this.isPanning && moved > DRAG_THRESHOLD_PX) {
+        this.isPanning = true;
+        this.renderer.domElement.setPointerCapture(event.pointerId);
+        this.renderer.domElement.style.cursor = "grabbing";
+      }
+      if (this.isPanning && this.isAvatarView && this.player) {
+        this.player.facing += FirstPersonView.turnOf(event.clientX - this.panFrom.x);
+        this.firstPerson.lookUpDown(event.clientY - this.panFrom.y);
+        this.panFrom = { x: event.clientX, y: event.clientY };
+        return;
+      }
+      if (this.isPanning && this.isOrbitMode) {
+        this.orbitCamera(event.clientX - this.panFrom.x, event.clientY - this.panFrom.y);
+        this.panFrom = { x: event.clientX, y: event.clientY };
+        return;
+      }
+      if (this.isPanning) {
+        const unitsPerPixel = this.visibleHeight / Math.max(this.viewHeight, 1) / this.camera.zoom;
+        this.cameraPan
+          .addScaledVector(this.screenRight, -(event.clientX - this.panFrom.x) * unitsPerPixel)
+          .addScaledVector(this.screenUp, (event.clientY - this.panFrom.y) * unitsPerPixel * (CAMERA_DISTANCE / this.cameraOffset.y));
+        // Sem limite a vista se perderia no espaço: no máximo até as pontas da estação.
+        const { minX, maxX, minZ, maxZ } = this.layout.bounds;
+        this.cameraPan.clampLength(0, (this.layout.mode === "rows" ? this.layout.hallLength / 2 : Math.max(maxX - minX, maxZ - minZ) / 2) + 4);
+        this.panFrom = { x: event.clientX, y: event.clientY };
+        return;
+      }
+    }
+    if (this.moving && !this.isPanning) {
+      const ndc = this.toNdc(event);
+      const point = this.floorPointAt(ndc.x, ndc.y);
+      if (!point) return;
+      this.moving.ghost.position.set(point.x, this.moving.ghost.position.y, point.z);
+      // Em cima de outro objeto, o cursor avisa que ali não solta (num posto, o veículo sobe nele: pode).
+      const station = this.productionFloor?.dropInfo(this.moving.target, point.x, point.z).stationColumnId;
+      const isBlocked = !station && this.isMoveBlocked(point.x, point.z);
+      this.renderer.domElement.style.cursor = isBlocked ? "not-allowed" : this.moving.isDrag ? "grabbing" : "crosshair";
+      return;
+    }
+    if (this.isMeasureMode && event.pointerType === "mouse" && !this.pointerDownAt) this.renderer.domElement.style.cursor = "crosshair";
+    else if (this.isOrbitMode && !this.moving && event.pointerType === "mouse" && !this.pointerDownAt) this.renderer.domElement.style.cursor = "grab";
+    else if (!this.isDecorMode && !this.moving && event.pointerType === "mouse" && !this.pointerDownAt) this.updateHoverCursor(event);
     if (!this.decor.hasPreview() || this.isDecorFollowingCenter || event.pointerType === "touch") return;
     const ndc = this.toNdc(event);
     const point = this.floorPointAt(ndc.x, ndc.y);
@@ -902,21 +1469,109 @@ export class StationEngine {
   private readonly handlePointerUp = (event: PointerEvent) => {
     const down = this.pointerDownAt;
     this.pointerDownAt = null;
-    if (!down || Math.hypot(event.clientX - down.x, event.clientY - down.y) > 6 || !this.isDecorMode) return;
+    this.panFrom = null;
+    this.pressedCar = null;
+    if (this.areaDrag) {
+      this.areaDrag = null;
+      this.renderer.domElement.style.cursor = "";
+      if (this.renderer.domElement.hasPointerCapture(event.pointerId)) this.renderer.domElement.releasePointerCapture(event.pointerId);
+      return;
+    }
+    if (this.moving?.isDrag) {
+      if (this.renderer.domElement.hasPointerCapture(event.pointerId)) this.renderer.domElement.releasePointerCapture(event.pointerId);
+      return this.dropMoving(event, true);
+    }
+    if (this.isPanning) {
+      this.isPanning = false;
+      this.renderer.domElement.style.cursor = "";
+      if (this.renderer.domElement.hasPointerCapture(event.pointerId)) this.renderer.domElement.releasePointerCapture(event.pointerId);
+      return;
+    }
+    if (!down || Math.hypot(event.clientX - down.x, event.clientY - down.y) > DRAG_THRESHOLD_PX) return;
+    // Fora do modo Decorar, o clique no piso leva o personagem até lá; no Decorar, o clique continua sendo dos itens.
+    if (this.moving) {
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      return this.dropMoving(event, false);
+    }
+    if (this.areaEditor) {
+      // No editor, clique no vazio só tira a seleção: o personagem não anda.
+      this.areaEditor.state.onSelect(null);
+      return;
+    }
+    if (this.isMeasureMode) {
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      const point = this.surfacePointAt(event);
+      if (!point) return;
+      const distance = this.measureTool.addPoint(point, event.shiftKey);
+      this.options.onEvent({ type: "measure", pending: this.measureTool.hasPendingPoint, distance });
+      return;
+    }
+    if (!this.isDecorMode) {
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      // Clique num veículo ou num posto abre o painel dele, em vez de andar até lá.
+      const ndc = this.toNdc(event);
+      this.pointer.set(ndc.x, ndc.y);
+      this.raycaster.setFromCamera(this.pointer, this.renderCamera);
+      const picked = this.productionFloor?.pick(this.raycaster);
+      if (picked?.type === "car") return this.options.onEvent({ type: "carPick", cardId: picked.cardId });
+      const loadId = this.dockTrucks?.pick(this.raycaster);
+      if (loadId) return this.options.onEvent({ type: "dockTruckPick", loadId });
+      const shelfId = this.nerpWarehouse?.pick(this.raycaster);
+      if (shelfId) return this.options.onEvent({ type: "nerpCellPick", shelfId });
+      if (picked?.type === "post") return this.options.onEvent({ type: "postPick", roomKey: picked.roomKey, columnId: picked.columnId });
+      this.walkToScreenPoint(event);
+      return;
+    }
     if (this.decor.hasPreview()) {
       if (!this.isDecorFollowingCenter && event.pointerType !== "touch") this.confirmDecorPlacement();
       return;
     }
     const ndc = this.toNdc(event);
     this.pointer.set(ndc.x, ndc.y);
-    this.raycaster.setFromCamera(this.pointer, this.camera);
+    this.raycaster.setFromCamera(this.pointer, this.renderCamera);
     const id = this.decor.pick(this.raycaster);
     if (id) this.options.onEvent({ type: "decorPick", id });
   };
 
+  /** Mão aberta sobre um veículo: dá para segurar e arrastar. */
+  private updateHoverCursor(event: PointerEvent) {
+    const ndc = this.toNdc(event);
+    this.pointer.set(ndc.x, ndc.y);
+    this.raycaster.setFromCamera(this.pointer, this.renderCamera);
+    const isOverCar = this.productionFloor?.pick(this.raycaster)?.type === "car";
+    this.renderer.domElement.style.cursor = isOverCar ? "grab" : "";
+  }
+
+  /**
+   * Solta a cópia no ponto do mouse. Fora de uma sala de Produção: no clique, a cópia continua no mouse até um lugar
+   * válido ou o Esc; no arraste, o veículo fica onde estava.
+   */
+  private dropMoving(event: PointerEvent, isDrag: boolean) {
+    if (!this.moving) return;
+    const ndc = this.toNdc(event);
+    const point = this.floorPointAt(ndc.x, ndc.y);
+    const { target } = this.moving;
+    const info = point ? this.productionFloor?.dropInfo(target, point.x, point.z) : null;
+    if (!point || !info?.roomKey) {
+      if (isDrag) this.cancelMove();
+      return;
+    }
+    if (!info.stationColumnId && this.isMoveBlocked(point.x, point.z)) {
+      if (isDrag) this.cancelMove();
+      this.options.onEvent({ type: "moveBlocked" });
+      return;
+    }
+    this.cancelMove();
+    this.options.onEvent({ type: "moveDrop", target, x: point.x, z: point.z, ...info });
+  }
+
   private readonly isRoomOpen = (room: RoomLayout) => {
     const accessApp = ROOM_KINDS[room.kind].accessApp;
-    return accessApp === null || this.options.appAccess[accessApp] === true;
+    if (accessApp !== null && this.options.appAccess[accessApp] !== true) return false;
+    const { trackingId, workspaceId } = room.config ?? {};
+    if (room.kind === "chat" && trackingId && !this.options.roomAccess.trackingIds.includes(trackingId)) return false;
+    if (room.kind === "production" && workspaceId && !this.options.roomAccess.workspaceIds.includes(workspaceId)) return false;
+    return true;
   };
 
   private bumpLockedDoor(room: RoomLayout) {
@@ -953,9 +1608,10 @@ export class StationEngine {
   // não só do comprimento do corredor. Com o celular em pé, as pontas cortavam.
   private mapHeight() {
     const aspect = this.viewWidth / Math.max(this.viewHeight, 1);
-    const halfLength = this.layout.hallLength / 2 + 1;
-    const halfDepth = ROOM_OFFSET_Z + ROOM_DEPTH / 2 + 0.5;
-    const view = new THREE.Matrix4().lookAt(CAMERA_OFFSET, new THREE.Vector3(), THREE.Object3D.DEFAULT_UP).setPosition(CAMERA_OFFSET).invert();
+    const { minX, maxX, minZ, maxZ } = this.layout.bounds;
+    const halfLength = (maxX - minX) / 2;
+    const halfDepth = (maxZ - minZ) / 2;
+    const view = new THREE.Matrix4().lookAt(this.cameraOffset, new THREE.Vector3(), THREE.Object3D.DEFAULT_UP).setPosition(this.cameraOffset).invert();
     let maxRight = 0;
     let maxUp = 0;
     const corner = new THREE.Vector3();
@@ -1037,6 +1693,7 @@ export class StationEngine {
     this.renderer.domElement.style.height = "100%";
     this.finish.setSize(width, height);
     this.applyCameraSize();
+    this.firstPerson.resize(width / height);
     drawSky(this.skyCanvas, width, height);
     this.skyTexture.needsUpdate = true;
   }
@@ -1053,13 +1710,15 @@ export class StationEngine {
       if (point) this.emitDecorState(this.decor.movePreview(point.x, point.z));
     }
     this.updateRemotes(delta);
-    this.updateQueue(delta);
+    this.updateChatRooms(delta);
     this.updateRoom();
     this.updateInteraction();
     this.animateWorld(delta);
     this.portals.update(delta, this.elapsed);
     this.particles.update(delta);
     this.updateCamera(delta);
+    this.measureTool.update(this.renderCamera, this.viewHeight);
+    this.finish.setCamera(this.renderCamera);
     this.finish.render();
     this.finish.watchSpeed(delta);
   };
@@ -1068,12 +1727,29 @@ export class StationEngine {
     const player = this.player;
     if (!player || !this.built) return;
     const direction = new THREE.Vector3();
-    this.keys.forEach((key) => {
-      const [right, up] = MOVE_KEYS[key];
-      direction.addScaledVector(this.screenRight, right).addScaledVector(this.screenUp, up);
-    });
-    direction.addScaledVector(this.screenRight, this.joystick.x).addScaledVector(this.screenUp, this.joystick.y);
-    if (direction.lengthSq() > 0.01) {
+    const isAvatarView = this.isAvatarView;
+    if (isAvatarView) {
+      // Visão do avatar: ↑/↓ andam na direção para onde ele olha; ←/→ giram (spec 0141, RF-4).
+      let forward = this.joystick.y;
+      let turn = this.joystick.x;
+      this.keys.forEach((key) => {
+        const [right, up] = MOVE_KEYS[key];
+        forward += up;
+        turn += right;
+      });
+      player.facing -= THREE.MathUtils.clamp(turn, -1, 1) * AVATAR_TURN_SPEED * delta;
+      direction.set(Math.sin(player.facing), 0, Math.cos(player.facing)).multiplyScalar(THREE.MathUtils.clamp(forward, -1, 1));
+      // Só girar não cancela a caminhada pelo clique; andar com a seta, sim.
+      if (Math.abs(forward) < 0.1 && player.route.length) direction.set(0, 0, 0);
+    } else {
+      this.keys.forEach((key) => {
+        const [right, up] = MOVE_KEYS[key];
+        direction.addScaledVector(this.screenRight, right).addScaledVector(this.screenUp, up);
+      });
+      direction.addScaledVector(this.screenRight, this.joystick.x).addScaledVector(this.screenUp, this.joystick.y);
+    }
+    const isSteering = direction.lengthSq() > 0.01;
+    if (isSteering) {
       // Mexer no teclado ou no joystick cancela a caminhada automática.
       player.route = [];
     } else if (player.route.length) {
@@ -1087,10 +1763,11 @@ export class StationEngine {
     player.velocity.lerp(direction.multiplyScalar(WALK_SPEED), 1 - Math.exp(-delta * 14));
     if (player.velocity.lengthSq() > 0.05) {
       const before = player.position.clone();
-      const next = moveWithCollision(this.layout, this.collisionObstacles(), player.position, player.velocity.x * delta, player.velocity.z * delta, this.isRoomOpen);
+      const next = moveWithCollision(this.layout, this.stepObstacles(player.position), player.position, player.velocity.x * delta, player.velocity.z * delta, this.isRoomOpen);
       player.position.set(next.x, 0, next.z);
       if (next.lockedRoom) this.bumpLockedDoor(next.lockedRoom);
-      player.facing += wrapAngle(Math.atan2(player.velocity.x, player.velocity.z) - player.facing) * Math.min(delta * 14, 1);
+      // Na visão do avatar com as setas, quem vira é ←/→: andar de ré não pode dar meia-volta.
+      if (!(isAvatarView && isSteering)) player.facing += wrapAngle(Math.atan2(player.velocity.x, player.velocity.z) - player.facing) * Math.min(delta * 14, 1);
       const moved = before.distanceTo(player.position);
       player.isWalking = moved > 0.01;
       // Preso num móvel a caminho do ponto: desiste dele e segue para o próximo.
@@ -1100,6 +1777,8 @@ export class StationEngine {
     }
     player.rig.root.position.copy(player.position);
     player.rig.root.rotation.y = player.facing;
+    // O próprio corpo some na primeira pessoa; na terceira, a câmera olha para ele.
+    player.rig.root.visible = !isAvatarView || this.viewMode === "third";
     player.rig.update(delta, player.isWalking);
     this.playerDustTimer = player.isWalking ? this.playerDustTimer + delta : 0;
     if (this.playerDustTimer >= DUST_EVERY_SECONDS) {
@@ -1136,13 +1815,11 @@ export class StationEngine {
         }
       });
       if (!next) {
-        this.queueLeads.forEach((lead, id) => {
-          if (!lead.rig.root.visible || lead.state === "leaving") return;
-          const distance = lead.position.distanceTo(player.position);
-          if (distance < nearestDistance) {
-            nearestDistance = distance;
-            next = { kind: "lead", id, name: lead.name };
-          }
+        this.chatScenes.forEach((scene) => {
+          const lead = scene.nearestLead(player.position, nearestDistance);
+          if (!lead) return;
+          nearestDistance = lead.distance;
+          next = { kind: "lead", id: lead.id, name: lead.name };
         });
       }
       if (!next) {
@@ -1160,19 +1837,13 @@ export class StationEngine {
 
   private animateWorld(delta: number) {
     if (!this.built) return;
+    if (!this.reduceMotion) this.decor.animate(delta, this.elapsed);
     const playerPosition = this.player?.position;
     this.built.rooms.forEach((visual) => {
       const { layout } = visual;
-      if (!this.reduceMotion) {
-        visual.ring?.scale.setScalar(1 + Math.sin(this.elapsed * 3) * 0.08);
-        if (visual.spinner) visual.spinner.rotation.z += delta * 0.6;
-        visual.screens.forEach((screen, index) => {
-          (screen.material as THREE.MeshStandardMaterial).emissiveIntensity = 1.75 + Math.sin(this.elapsed * 3 + index) * 0.2;
-        });
-      }
       // Porta trancada para mim fica fechada, mesmo com um colega passando por ela.
       const isOpenForMe = this.isRoomOpen(layout);
-      const isNearDoorPoint = (point: THREE.Vector3) => Math.hypot(point.x - layout.cx, point.z - layout.doorWallZ) < 2.8;
+      const isNearDoorPoint = (point: THREE.Vector3) => layout.doors.some((door) => Math.hypot(point.x - door.x, point.z - door.z) < 2.8);
       let isNearDoor = isOpenForMe && !!playerPosition && isNearDoorPoint(playerPosition);
       this.remotes.forEach((remote) => {
         if (isOpenForMe && remote.hasPosition && isNearDoorPoint(remote.position)) isNearDoor = true;
@@ -1182,29 +1853,57 @@ export class StationEngine {
       if (shake > 0) this.doorShake.set(layout.key, Math.max(0, shake - delta * 2.5));
       const shakeOffset = this.reduceMotion ? 0 : Math.sin(this.elapsed * 60) * 0.06 * shake;
       visual.doorPanels.forEach((panel) => {
-        panel.position.x = panel.userData.closedX + panel.userData.side * visual.doorOpen * (DOOR_WIDTH / 2 + 0.05) + shakeOffset;
+        panel.position.x = panel.userData.closedX + panel.userData.side * visual.doorOpen * (panel.userData.travel ?? DOOR_WIDTH / 2 + 0.05) + shakeOffset;
       });
       if (visual.enterGlow > 0) {
         visual.enterGlow = Math.max(0, visual.enterGlow - delta * 1.5);
-        visual.floorMaterial.emissive.set(ROOM_KINDS[layout.kind].color);
-        visual.floorMaterial.emissiveIntensity = visual.enterGlow * 0.35;
+        if (visual.enterWash) visual.enterWash.opacity = visual.enterGlow * 0.3;
+        else {
+          visual.floorMaterial.emissive.set(ROOM_KINDS[layout.kind].color);
+          visual.floorMaterial.emissiveIntensity = visual.enterGlow * 0.35;
+        }
       }
+    });
+    // Telhado do terreno (spec 0147): some quase todo com o personagem debaixo dele e fica translúcido no mapa; na visão
+    // do avatar fica inteiro, como o teto de verdade.
+    this.built.roofs.forEach((roof) => {
+      const margin = roof.margin ?? 1;
+      const isUnder =
+        !!playerPosition &&
+        playerPosition.x > roof.rect.minX - margin &&
+        playerPosition.x < roof.rect.maxX + margin &&
+        playerPosition.z > roof.rect.minZ - margin &&
+        playerPosition.z < roof.rect.maxZ + margin;
+      const target = this.isAvatarView ? 1 : this.mode === "map" ? 0.3 : isUnder ? 0.12 : 1;
+      if (Math.abs(target - roof.opacity) < 0.005) return;
+      roof.opacity += (target - roof.opacity) * Math.min(delta * 6, 1);
+      roof.material.opacity = roof.opacity;
+      roof.material.depthWrite = roof.opacity > 0.95;
     });
   }
 
   private updateCamera(delta: number) {
     if (!this.player) return;
+    if (this.isAvatarView) this.firstPerson.update(this.player.position, this.player.facing);
     const isMap = this.mode === "map";
-    const target = isMap ? new THREE.Vector3() : this.player.position.clone().addScaledVector(this.player.velocity, 0.25).setY(0);
+    // Andando, a câmera volta aos poucos para o personagem; parado, fica onde o arraste deixou.
+    if (!isMap && this.player.isWalking) this.cameraPan.multiplyScalar(Math.exp(-delta * 4));
+    const { minX, maxX, minZ, maxZ } = this.layout.bounds;
+    const target = (isMap ? new THREE.Vector3((minX + maxX) / 2, 0, (minZ + maxZ) / 2) : this.player.position.clone().addScaledVector(this.player.velocity, 0.25).setY(0)).add(this.cameraPan);
     this.cameraFocus.lerp(target, 1 - Math.exp(-delta * (isMap ? 3 : 5)));
     this.visibleHeight += ((isMap ? this.mapHeight() : this.playHeight()) - this.visibleHeight) * (1 - Math.exp(-delta * 3));
     this.applyCameraSize();
-    this.camera.position.copy(this.cameraFocus).add(CAMERA_OFFSET);
+    this.camera.position.copy(this.cameraFocus).add(this.cameraOffset);
     this.camera.lookAt(this.cameraFocus);
   }
 
   private readonly handleKeyDown = (event: KeyboardEvent) => {
     if (isTypingTarget(event.target)) return;
+    if (event.key === "Escape" && this.moving) {
+      event.preventDefault();
+      this.cancelMove();
+      return;
+    }
     const key = event.key.toLowerCase();
     if (!(key in MOVE_KEYS)) return;
     event.preventDefault();
@@ -1232,8 +1931,18 @@ export class StationEngine {
 
   private readonly handleWheel = (event: WheelEvent) => {
     event.preventDefault();
-    this.zoomBy(event.deltaY > 0 ? 0.9 : 1.1);
+    this.zoomByWheel(event);
   };
+
+  /**
+   * Roda do mouse e pinça do trackpad. No Mac a pinça chega como roda com Ctrl e passos pequenos: o zoom acompanha o
+   * tamanho do gesto, em vez de pular um degrau fixo a cada evento.
+   */
+  zoomByWheel(event: WheelEvent) {
+    const pixels = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? event.deltaY * 16 : event.deltaY;
+    const speed = event.ctrlKey ? PINCH_ZOOM_PER_PX : WHEEL_ZOOM_PER_PX;
+    this.zoomBy(THREE.MathUtils.clamp(Math.exp(-pixels * speed), 0.8, 1.25));
+  }
 }
 
 function toFloorPoint(point: { x: number; z: number }) {

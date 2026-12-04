@@ -1,7 +1,8 @@
 Modelos 3D da Órbita Station (specs 0117 e 0118)
 
-characters/Knight|Rogue|Ranger|Mage|Barbarian.glb, *.png, animations-*.glb
-  KayKit Adventurers 2.0 — Kay Lousberg (www.kaylousberg.com) — CC0 1.0
+people/man-casual|man-hoodie|man-worker|man-suit|woman-casual|woman-formal|woman-suit|woman-worker.glb
+  Ultimate Modular Men Pack e Ultimate Modular Women Pack — Quaternius (quaternius.com) — CC0 1.0
+  Reempacotados em GLB só com as animações usadas (spec 0142).
 
 furniture/chair_A_wood, chair_stool, table_medium_long, couch_pillows, cactus_medium_A|B, atlas-kaykit.png
 furniture/armchair*, couch*, table_low|small|medium, lamp_standing, shelf_B_*_decorated, cabinet_*_decorated,
@@ -11,5 +12,30 @@ furniture/armchair*, couch*, table_low|small|medium, lamp_standing, shelf_B_*_de
 furniture/kenney-*.glb, atlas-kenney.png
   Space Station Kit — Kenney (www.kenney.nl) — CC0 1.0
 
-characters/orbita-helmet.glb
-  Avatar Órbita — feito para a Órbita (capacete e visor)
+vehicles/sedan|suv|hatchback-sports|van|truck|truck-flat|delivery|tractor|box.glb, vehicles/Textures/colormap.png
+  Car Kit 3.1 — Kenney (www.kenney.nl) — CC0 1.0 (sala de Produção, spec 0131)
+
+vehicles/cab-van-quaternius.glb (cabine e rodas da van, VUC e 3/4 nas docas do galpão)
+  "Truck" — Quaternius (quaternius.com), via poly.pizza/m/cXw6oiFtZ8 — CC0 1.0
+
+vehicles/cab-truck-jtoastie.glb (cabine, cavalo e rodas dos caminhões e da carreta nas docas do galpão)
+  "Cargo Truck" — J-Toastie, via poly.pizza/m/Fy3WI3uXNQ — CC BY 3.0 (creativecommons.org/licenses/by/3.0)
+
+vehicles/real/sedan|hatchback|suv|pickup|van.glb (veículos realistas da sala de Produção, spec 0147)
+  "Generic passenger car pack" — Comrade1280 (sketchfab.com/comrade1280) — CC BY 4.0
+  (sketchfab.com/3d-models/generic-passenger-car-pack-20f9af9b8a404d5cb022ac6fe87f21f5). Um carro por arquivo, endireitado,
+  com textura em WebP de até 1024 px.
+
+vehicles/real/truck.glb, vehicles/real/delivery.glb (caminhão baú)
+  "LCT 3000 '95 - Low poly model" e "LCT 3000 '07- Low poly model" — Daniel Zhabotinsky (sketchfab.com/DanielZhabotinsky) — CC BY 4.0
+  (sketchfab.com/3d-models/663a0953c038434a918cb85725c88ffa e .../3be03b6a43aa41898c9ca806b8787052). Textura em WebP.
+
+vehicles/real/bus.glb (ônibus)
+  "Generic Town Bus" — own.guest (sketchfab.com/own.guest) — CC BY 4.0
+  (sketchfab.com/3d-models/generic-town-bus-14fe03d792914d51b6c6250b393c44fd). Textura em WebP.
+
+vehicles/real/tow.glb (reboque de plataforma)
+  "Generic civil service vehicles pack" — Comrade1280 (sketchfab.com/comrade1280) — CC BY 4.0
+  (sketchfab.com/3d-models/generic-civil-service-vehicles-pack-8ff2a13f30914932a70c7950cfa58465). Só o reboque, endireitado.
+  ALTERADO: pintura amarela trocada por branco, faixa da cabine em marinho e a marca da Alpha Garage nas portas. Por
+  levar a marca de um cliente, este arquivo é da Alpha Garage: para outras empresas, usar a versão sem a marca.

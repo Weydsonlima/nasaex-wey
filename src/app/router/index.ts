@@ -146,7 +146,7 @@ export const router = {
   linnker: linnkerRouter,
   spaceStation: base.use(appRouterPermission("space-station")).router(spaceStationRouter),
   // Avatar é dado pessoal: fica fora da matriz (spec 0119, RF-4).
-  orbitaStation: base.use(appRouterPermission("orbita-station", { skipPathSegments: ["avatar"] })).router(orbitaStationRouter),
+  orbitaStation: base.use(appRouterPermission("orbita-station", { skipPathSegments: ["avatar", "cards"] })).router(orbitaStationRouter),
   worldEvents: worldEventsRouter,
   companySpace: companySpaceRouter,
   profileCard: profileCardRouter,

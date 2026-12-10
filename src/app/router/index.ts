@@ -16,6 +16,7 @@ import { agendaRouter } from "./agenda";
 import { rodizioRouter } from "./rodizio";
 import { widgetsRouter } from "./widgets";
 import { workspaceRoutes } from "@/features/workspace/server/routes";
+import { checklistBroadcastRoutes } from "@/features/checklist-broadcast/server/routes";
 import { actionRoutes } from "@/features/actions/server/routes";
 
 import { columnRoutes } from "./column";
@@ -93,6 +94,7 @@ export const router = {
   rodizio: rodizioRouter,
   widgets: widgetsRouter,
   workspace: workspaceRoutes,
+  checklistBroadcast: checklistBroadcastRoutes,
   action: actionRoutes,
   platformIntegrations: platformIntegrationsRouter,
   channelInsights: channelInsightsRouter,
